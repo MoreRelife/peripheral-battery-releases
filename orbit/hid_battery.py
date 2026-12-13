@@ -1,6 +1,4 @@
-"""Generic HID Battery Strength reader. Only declared, byte-aligned battery
-fields are queried. Never subscribe to keyboard or pointer input streams.
-"""
+"""Read declared battery fields without subscribing to any HID input stream."""
 
 from dataclasses import dataclass
 
@@ -12,6 +10,13 @@ class Field:
     offset: int
     length: int
     maximum: int
+    shift: int
+    bits: int
+    usage: int
+
+
+STRENGTH = 0x060020
+RELATIVE_CHARGE = 0x850064
 
 
 def parse_descriptor(data):
@@ -23,6 +28,7 @@ def parse_descriptor(data):
     # HID short item tags: usage page, logical min/max, report size/id/count.
     globals_ = {0: 0, 1: 0, 2: 0, 7: 0, 8: 0, 9: 0}
     stack, usage, positions, found = [], [], {}, []
+    data_bits = {}
     pos = 0
     while pos < len(data):
         code = data[pos]
@@ -57,25 +63,30 @@ def parse_descriptor(data):
                 start = positions.get(key, 0)
                 size, count = globals_[7], globals_[9]
                 positions[key] = start + size * count
+                if not value & 1:
+                    data_bits[key] = data_bits.get(key, 0) + size * count
                 if (
                     tag in (8, 11)
-                    and size == 8
+                    and 7 <= size <= 16
                     and count == 1
-                    and start % 8 == 0
                     and value & 7 == 2
                     and globals_[1] == 0
-                    and globals_[2] in (100, 255)
-                    and usage == [0x60020]
+                    and globals_[2] < (1 << size)
+                    and (
+                        (usage == [STRENGTH] and globals_[2] in (100, 255, 1000, 1023, 65535))
+                        or (usage == [RELATIVE_CHARGE] and globals_[2] == 100)
+                    )
                     and globals_[8] <= 255
                 ):
-                    found.append((key, start // 8, globals_[2]))
+                    found.append((key, start, globals_[2], size, usage[0]))
             usage = []
     if stack:
         return {}, []
     return positions, [
-        Field(*key, offset + 1, (positions[key] + 7) // 8 + 1, maximum)
-        for key, offset, maximum in found
-        if 8 <= positions[key] <= 1024
+        Field(*key, start // 8 + 1, (positions[key] + 7) // 8 + 1, maximum,
+              start % 8, size, code)
+        for key, start, maximum, size, code in found
+        if positions[key] <= 1024 and (key[0] != 8 or data_bits[key] == size)
     ]
 
 
@@ -89,20 +100,32 @@ def report_lengths(descriptor, tag):
     return {rid: 1 + (bits + 7) // 8 for (kind, rid), bits in positions.items() if kind == tag >> 4}
 
 
-def read_strength(h):
+def read_battery(h):
+    """Return a single unambiguous percentage and its declared HID usage."""
+    levels = {}
+    reports = {}
     for field in sorted(fields(h.get_report_descriptor()), key=lambda f: -f.kind):
-        # An input GET is allowed only for a dedicated battery-only report.
-        if field.kind == 8 and field.length != 2:
-            continue
-        getter = h.get_feature_report if field.kind == 11 else h.get_input_report
+        key = field.kind, field.report
         try:
-            packet = bytes(getter(field.report, field.length))
-        except OSError:
+            if key not in reports:
+                getter = h.get_feature_report if field.kind == 11 else h.get_input_report
+                reports[key] = bytes(getter(field.report, field.length))
+            packet = reports[key]
+        except (OSError, AttributeError, ValueError, TypeError):
             continue
         if not field.report and len(packet) == field.length - 1:
             packet = b"\0" + packet
         if len(packet) != field.length or packet[0] != field.report:
             continue
-        level = packet[field.offset]
+        raw = int.from_bytes(packet[field.offset:field.offset + 3], "little")
+        level = (raw >> field.shift) & ((1 << field.bits) - 1)
         if level <= field.maximum:
-            return round(level * 100 / field.maximum)
+            label = "HID Battery Strength" if field.usage == STRENGTH else "HID Relative State of Charge"
+            levels.setdefault(round(level * 100 / field.maximum), label)
+    if len(levels) == 1:
+        return next(iter(levels.items()))
+    return None, ""
+
+
+def read_strength(h):
+    return read_battery(h)[0]

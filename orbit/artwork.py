@@ -1,12 +1,14 @@
 """Shared panel palette and resolution-independent device artwork."""
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainterPath, QPen
+from PySide6.QtGui import QColor, QLinearGradient, QPainterPath, QPen
 
 LIGHT = {
-    "ink": "#191D22",
-    "muted": "#646B75",
-    "surface": "#F3F5F7",
+    "ink": "#182128",
+    "muted": "#586673",
+    "surface": "#F1F4F6",
+    "tag": "#E5F6EF",
+    "tag_ink": "#076848",
     "control": "#FFFFFF",
     "track": "#E3E8EC",
     "line": "#E2E6EA",
@@ -23,7 +25,9 @@ DARK = {
     "ink": "#F6F7F9",
     "muted": "#B4BAC5",
     "surface": "#202226",
-    "control": "#2D3035",
+    "control": "#2B3036",
+    "tag": "#193F35",
+    "tag_ink": "#83EEC3",
     "track": "#494F57",
     "line": "#42454A",
     "edge": "#4D5157",
@@ -35,14 +39,6 @@ DARK = {
     "accent": "#66E4B0",
     "on_accent": "#12261E",
 }
-
-
-def latin(size, weight=550):
-    font = QFont("Inter")
-    font.setPixelSize(size)
-    font.setVariableAxis(QFont.Tag.fromString("opsz"), min(size, 32))
-    font.setVariableAxis(QFont.Tag.fromString("wght"), weight)
-    return font
 
 
 def stroke(color, width):

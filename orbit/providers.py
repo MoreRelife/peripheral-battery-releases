@@ -7,17 +7,20 @@ from dataclasses import replace
 
 from . import windows_devices
 from .atk import poll_mouse
-from .hid_battery import read_strength
+from .hid_battery import read_battery
 from .profiles import (
     COMPX,
     KEY,
     LOGI_MULTI,
     MOUSE,
+    RAZER_DIRECT,
+    RAZER_KEY,
+    RAZER_MOUSE,
     WIRED_COMPX,
     WIRED_KEYBOARDS,
     profiles,
 )
-from .protocols import IO_ERRORS, READERS, logi, opened, result, rog_omni
+from .protocols import IO_ERRORS, READERS, logi, opened, razer_reading, result, rog_omni
 from .state import Observation, is_evo80
 
 
@@ -36,15 +39,16 @@ def role(entries, info, matched):
             kinds.add(MOUSE if e["usage"] == 2 else KEY)
     if len(kinds) == 1:
         return next(iter(kinds))
-    if len(kinds) == 2 or info.get("bluetooth"):
+    if len(kinds) == 2 or info.get("bluetooth") or info.get("levels"):
         names = " ".join([e.get("product_string") or "" for e in entries] + info.get("names", []))
-        words = re.findall(r"\b(mouse|keyboard)\b|(鼠标|键盘)", names.lower())
-        roles = {MOUSE if (a or b) in ("mouse", "鼠标") else KEY for a, b in words}
+        words = re.findall(r"\b(mouse|keyboard)\b|(鼠标|键盘|滑鼠|鍵盤)", names.lower())
+        roles = {MOUSE if (a or b) in ("mouse", "鼠标", "滑鼠") else KEY for a, b in words}
         if len(roles) == 1:
             return next(iter(roles))
 
 
 def system_name(info, entries, kind):
+    fallback = ""
     for text in info.get("names", []) + [e.get("product_string") for e in entries]:
         if text and text.lower() not in (
             "hid keyboard device",
@@ -61,20 +65,32 @@ def system_name(info, entries, kind):
             "蓝牙 hid 设备",
             "电池服务",
         ):
-            return " ".join(text.split())[:72]
-    return "键盘" if kind == KEY else "鼠标"
+            name = " ".join(text.split())[:72]
+            if strip_transport(name):
+                return name
+            fallback = fallback or name
+    return fallback or ("键盘" if kind == KEY else "鼠标")
 
 
 def is_named_wireless(entries, title):
     # Show a named but unreadable wireless product only if it is unambiguous.
     # A generic USB receiver alone isn't evidence that a peripheral is paired.
-    text = (title + " " + " ".join(e.get("manufacturer_string") or "" for e in entries)).lower()
-    family = re.search(r"\b(?:atk|mchose|razer|rog|logi|logitech)\b|迈从|雷蛇|罗技", text)
-    if not family or not re.search(
-        r"wireless|2[.]4g|无线|bluetooth|lightspeed|hyperspeed|蓝牙", text
-    ):
+    text = " ".join([title] + [e.get("product_string") or "" for e in entries]).casefold()
+    if not re.search(r"wireless|2[.]4\s*g|无线|無線|bluetooth|lightspeed|hyperspeed|蓝牙|藍牙", text):
         return False
-    return bool(re.search(r"\b(?:keyboard|mouse)\b|键盘|鼠标|[a-z]{1,6}[0-9]{1,4}", title.lower()))
+    if re.search(r"headset|audio|gamepad|controller|耳机|手柄", text):
+        return False
+    # Require a product name in addition to generic receiver/transport terms.
+    name = strip_transport(title)
+    return bool(name and re.search(r"mouse|keyboard|键盘|鼠标|滑鼠|鍵盤|[a-z]\d", title.casefold()))
+
+
+def strip_transport(name):
+    return re.sub(
+        r"\b(?:usb|wireless|wired|receiver|dongle|bluetooth|ble|bt|2\.4\s*g(?:hz)?|"
+        r"mouse|keyboard|gaming|lightspeed|hyperspeed)\b|接收器|无线|無線|蓝牙|藍牙|鼠标|键盘|滑鼠|鍵盤",
+        " ", name.casefold(),
+    ).strip(" ._-()")
 
 
 def cable_profile(entries):
@@ -97,6 +113,9 @@ def connection_type(entries, kind, cable):
         return "wired"
     names = " ".join(e.get("product_string") or "" for e in entries).lower()
     ids = {(e["vendor_id"], e["product_id"]) for e in entries}
+    for vid, pid in ids:
+        if vid == 0x1532 and pid in RAZER_MOUSE | RAZER_KEY:
+            return "wired" if pid in RAZER_DIRECT else "receiver"
     if ids.intersection(COMPX) or (0x36B0, 0x3002) in ids or (0x36B0, 0x3071) in ids:
         return "receiver"
     if re.search(r"receiver|dongle|接收器|2[.]4\s*g|无线接收", names):
@@ -123,6 +142,10 @@ def device_family(reading):
     # EVO80 appends the selected Bluetooth slot to its advertised name.
     if reading.device == KEY and is_evo80(reading.model):
         return (KEY, "evo80")
+    model = strip_transport(reading.model)
+    # Normalize connection suffixes only when a model identifier remains.
+    if re.search(r"[a-z]", model) and re.search(r"\d", model):
+        return (reading.device, " ".join(model.split()))
     return (reading.device, reading.model.casefold())
 
 
@@ -152,7 +175,18 @@ def priority(reading):
         reading.connection == "wired",
         reading.connection == "bluetooth",
         reading.connection != "usb",
+        reading.dpi is not None or reading.polling_source == "device",
     )
+
+
+def with_connection(reading, connection):
+    # EVO80 tri-mode PCB specifications, not a measurement of input events.
+    # https://www.qwertykeys.com/products/evo80
+    if reading.device == KEY and is_evo80(reading.model) and reading.polling_hz is None:
+        hz = {"receiver": 1000, "wired": 1000, "bluetooth": 125}.get(connection)
+        if hz:
+            return replace(reading, connection=connection, polling_hz=hz, polling_source="spec")
+    return replace(reading, connection=connection)
 
 
 def probe_physical(job):
@@ -163,6 +197,8 @@ def probe_physical(job):
     if info.get("bluetooth") or any(windows_devices.bluetooth_hid(e) for e in entries):
         return probe_bluetooth(entries, info, tag)
     jobs = [(e, *m) for e in entries for m in profiles(e)]
+    if info.get("non_input") and not info.get("categories") and not jobs:
+        return []
     roles = {m[1] for m in jobs}
     cable = cable_profile(entries)
     if cable:
@@ -176,20 +212,29 @@ def probe_physical(job):
         if product not in ("鼠标", "键盘"):
             title = product
     readings = probe_sources(entries, info, jobs, tag, kind, title, connection)
-    return [replace(reading, connection=connection) for reading in readings]
+    return [with_connection(reading, connection) for reading in readings]
 
 
 def standard_level(entries):
+    levels = {}
     for entry in entries:
-        if entry.get("usage_page") not in (1, 6, 12, 0x85) or not entry.get("path"):
+        if entry.get("usage_page") not in (1, 6, 12, 0x84, 0x85) or not entry.get("path"):
             continue
         try:
             with opened(entry) as h:
-                level = read_strength(h)
+                level, source = read_battery(h)
             if level is not None:
-                return level
+                levels.setdefault(level, source)
         except IO_ERRORS:
             continue
+    return next(iter(levels.items())) if len(levels) == 1 else (None, "")
+
+
+def published_level(info, entries):
+    levels = {n for n in info.get("levels", ()) if type(n) is int and 0 <= n <= 100}
+    if len(levels) == 1:
+        return next(iter(levels)), "Windows"
+    return standard_level(entries)
 
 
 def probe_bluetooth(entries, info, tag):
@@ -206,45 +251,60 @@ def probe_bluetooth(entries, info, tag):
         kind = KEY
     if kind is None:
         return []
-    levels = {n for n in info.get("levels", set()) if type(n) is int and 0 <= n <= 100}
-    if len(levels) == 1:
-        level = next(iter(levels))
-        source = "Windows"
-    else:
-        level = standard_level(entries)
-        source = "HID Battery Strength" if level is not None else ""
+    level, source = published_level(info, entries)
     reading = result(kind, title, tag, level, "unsupported")
-    return [replace(reading, connection="bluetooth", detail=source)]
+    return [with_connection(replace(reading, detail=source), "bluetooth")]
+
+
+def with_performance(battery, reading):
+    return replace(battery, dpi=reading.dpi, dpi_y=reading.dpi_y,
+                   polling_hz=reading.polling_hz, polling_source=reading.polling_source)
 
 
 def probe_sources(entries, info, jobs, tag, kind, title, connection):
-    levels = info.get("levels", set())
     # A published charge belongs to the whole container, not every HID collection.
     multi = any(
         (e["vendor_id"], e["product_id"]) == (0x0B05, 0x1ACE)
         or (e["vendor_id"] == 0x046D and e["product_id"] in LOGI_MULTI)
         for e in entries
     )
-    if kind and len(levels) == 1 and not multi:
-        return [replace(result(kind, title, tag, next(iter(levels))), detail="Windows")]
-    if not entries:
-        return []
-    vid, pid = entries[0]["vendor_id"], entries[0]["product_id"]
-    if (vid, pid) == (0x0B05, 0x1ACE):
-        return list(rog_omni(entries, tag))
-    if vid == 0x046D and multi:
+    if multi:
+        if any((e["vendor_id"], e["product_id"]) == (0x0B05, 0x1ACE) for e in entries):
+            return list(rog_omni(entries, tag))
         return preferred(logi(entries, tag))
-    if kind and not multi:
-        percent = standard_level(entries)
+    battery = None
+    if kind:
+        percent, source = published_level(info, entries)
         if percent is not None:
-            return [replace(result(kind, title, tag, percent), detail="HID Battery Strength")]
-    if vid == 0x046D:
+            battery = replace(result(kind, title, tag, percent), detail=source)
+    if kind and any(j[3] == "razer" for j in jobs):
+        for e, role_name, _, protocol, _ in jobs:
+            if protocol != "razer" or role_name != kind:
+                continue
+            try:
+                with opened(e) as h:
+                    value = razer_reading(h, e["product_id"], kind, title, tag, battery)
+                if value is not None:
+                    return [value]
+            except IO_ERRORS:
+                continue
+        return [battery or result(kind, title, tag, None, "unsupported")]
+    if entries and entries[0]["vendor_id"] == 0x046D:
         observations = preferred(logi(entries, tag))
+        if battery:
+            matches = [o for o in observations if o.device == kind]
+            if len(matches) == 1:
+                battery = with_performance(battery, matches[0])
+            return [battery]
         if observations:
             return observations
+    if battery:
+        return [battery]
+    if not entries:
+        return []
     if not jobs and kind and (connection in ("wired", "usb") or is_named_wireless(entries, title)):
         return [result(kind, title, tag, None, "unsupported")]
-    return probe_profiles(jobs, tag)
+    return probe_profiles([job for job in jobs if job[3] != "razer"], tag)
 
 
 def probe_profiles(jobs, tag):

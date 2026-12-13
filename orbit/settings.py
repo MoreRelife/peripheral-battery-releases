@@ -26,7 +26,7 @@ OPTIONS = (
     ),
     (
         "tray_font",
-        "托盘字体",
+        "显示字体",
         (
             ("Manrope", "manrope"),
             ("小米 MiSans", "misans"),

@@ -16,16 +16,17 @@ from .state import DeviceState, Observation, fixture
 from .ui import Panel
 
 
-def save_widget(widget, path):
+def save_widget(widget, path, scale=2):
     widget.ensurePolished()
     widget.show()
     QApplication.processEvents()
     widget.setFocus()
     QApplication.processEvents()
-    im = QImage(widget.width() * 2, widget.height() * 2, QImage.Format.Format_ARGB32_Premultiplied)
+    im = QImage(round(widget.width() * scale), round(widget.height() * scale),
+                QImage.Format.Format_ARGB32_Premultiplied)
+    im.setDevicePixelRatio(scale)
     im.fill(QColor("#17191C" if widget.colors is DARK else "#E8ECF0"))
     p = QPainter(im)
-    p.scale(2, 2)
     widget.render(p, QPoint())
     p.end()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -231,7 +232,10 @@ def smoke(app, args):
 
 
 def render(args):
+    from .fonts import available_tray_font
+
     panel = Panel()
+    panel.apply_font(available_tray_font("misans"))
     panel.apply_theme(args.dark)
     if args.input:
         raw = json.loads(args.input.read_text(encoding="utf-8"))
@@ -268,6 +272,8 @@ def render(args):
         "size": [widget.width(), widget.height()],
         "values": [s.value for s in panel.devices],
         "captions": [s.caption for s in panel.devices],
+        "panel_status": [s.panel_status for s in panel.devices],
+        "performance": [s.performance for s in panel.devices],
         "font": QFontInfo(panel.font()).family(),
         "desktop_operations": False,
     }

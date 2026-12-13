@@ -3,12 +3,16 @@
 import re
 import time
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime
 from functools import reduce
 from operator import xor
 
 from .hid_battery import report_lengths
-from .profiles import KEY, LOGI_MULTI, MOUSE, ROG
+from .profiles import (
+    KEY, LOGI_MULTI, MOUSE, RAZER_FAST_POLL, RAZER_KEY, RAZER_MOUSE,
+    RAZER_NO_BATTERY, RAZER_WIRED_KEYS, ROG,
+)
 from .state import Observation
 
 
@@ -126,21 +130,85 @@ def rog(h, rid, sub, offset, scale):
             return r[offset] * scale if sub != 7 or r[offset] else None
 
 
-def razer(h, kind):
-    if report_lengths(h.get_report_descriptor(), 0xB0).get(0) != 91:
-        return None
+def _razer_get(h, tid, field):
+    # Fixed GETs only. 0x85 means different things in the mouse and device classes.
+    size, group, command = {
+        "battery": (2, 7, 0x80), "dpi": (7, 4, 0x85),
+        "rate": (1, 0, 0x85), "fast_rate": (1, 0, 0xC0),
+    }[field]
+    q = bytearray(90)
+    q[1] = tid
+    q[5:8] = bytes((size, group, command))
+    q[88] = reduce(xor, q[2:88])
+    h.send_feature_report(b"\0" + q)
+    time.sleep(0.025)
+    r = bytes(h.get_feature_report(0, 91))
+    if len(r) == 91 and r[0] == 0:
+        r = r[1:]
+    if (
+        len(r) == 90 and r[0] == 2 and r[1:5] == q[1:5] and r[6:8] == q[6:8]
+        and (r[5] == size or (field == "fast_rate" and r[5] == 2))
+        and reduce(xor, r[2:89]) == 0
+    ):
+        return r[8:15]
+
+
+def _razer_battery(h, kind):
     for tid in (0x9F,) if kind == KEY else (0x1F, 0x3F, 0xFF, 0x08, 0x9F):
-        q = bytearray(90)
-        q[1] = tid
-        q[5:8] = b"\x02\x07\x80"
-        q[88] = reduce(xor, q[2:88])
-        h.send_feature_report(b"\0" + q)
-        time.sleep(0.025)
-        r = bytes(h.get_feature_report(0, 91))
-        if len(r) == 91:
-            r = r[1:]
-        if len(r) == 90 and r[0] == 2 and r[1:8] == q[1:8] and reduce(xor, r[2:89]) == 0:
-            return round(r[9] * 100 / 255)
+        reply = _razer_get(h, tid, "battery")
+        if reply:
+            return round(reply[1] * 100 / 255)
+
+
+def razer(h, kind):
+    if report_lengths(h.get_report_descriptor(), 0xB0).get(0) == 91:
+        return _razer_battery(h, kind)
+
+
+def razer_reading(h, pid, kind, name, tag, battery=None):
+    """Keep a system battery reading even when the optional vendor GETs fail."""
+    if (pid not in (RAZER_MOUSE if kind == MOUSE else RAZER_KEY)
+            or report_lengths(h.get_report_descriptor(), 0xB0).get(0) != 91):
+        return None
+    if battery is None:
+        level = None
+        if pid not in RAZER_NO_BATTERY:
+            try:
+                level = _razer_battery(h, kind)
+            except IO_ERRORS:
+                pass
+        battery = result(kind, name, tag, level, "unsupported" if pid in RAZER_NO_BATTERY else "timeout")
+    if kind == KEY and pid not in RAZER_FAST_POLL:
+        return battery
+    fast = pid in RAZER_FAST_POLL
+    tid = 0x1F
+    if kind == KEY and pid not in RAZER_WIRED_KEYS:
+        tid = 0x9F
+    elif pid in (0x007D, 0x0084):
+        tid = 0x3F
+    elif pid in (0x007A, 0x007B, 0x0083, 0x0088, 0x008A, 0x0098, 0x00A3):
+        tid = 0xFF
+    try:
+        response = _razer_get(h, tid, "fast_rate" if fast else "rate")
+        if response:
+            divisor = response[1] if fast else response[0]
+            if divisor in ((1, 2, 4, 8, 16, 32, 64) if fast else (1, 2, 8)):
+                hz = (8000 if fast else 1000) // divisor
+                battery = replace(battery, polling_hz=hz, polling_source="device")
+    except IO_ERRORS:
+        pass
+    if kind == MOUSE:
+        try:
+            dpi_tid = {0x0088: 0x1F, 0x0091: 0xFF}.get(pid, tid)
+            response = _razer_get(h, dpi_tid, "dpi")
+            if response and response[0] == 0:
+                x = int.from_bytes(response[1:3], "big")
+                y = int.from_bytes(response[3:5], "big")
+                if 50 <= x <= 65000 and 50 <= y <= 65000:
+                    battery = replace(battery, dpi=x, dpi_y=y)
+        except IO_ERRORS:
+            pass
+    return battery
 
 
 READERS = {
@@ -153,7 +221,6 @@ READERS = {
     "glw": glw,
     "mchose": mchose,
     "rog": rog,
-    "razer": razer,
 }
 
 
@@ -165,22 +232,56 @@ def result(kind, name, identity, level, status="timeout"):
     return Observation(kind, status, model=name, identity=identity)
 
 
+def hidpp_settings(kind, lookup, call):
+    """Read current HID++ settings only when the device advertises the feature."""
+    settings = {}
+    try:
+        rate = lookup(0x8061)
+        if rate:
+            report = call(rate, 2)
+            if report and report[0] <= 6:
+                settings.update(polling_hz=125 << report[0], polling_source="device")
+        else:
+            rate = lookup(0x8060)
+            report = call(rate, 1) if rate else b""
+            if report and report[0] in (1, 2, 4, 8):
+                settings.update(polling_hz=1000 // report[0], polling_source="device")
+        if kind == MOUSE:
+            extended = lookup(0x2202)
+            sensor = extended or lookup(0x2201)
+            if sensor:
+                report = call(sensor, 5 if extended else 2)
+                if len(report) >= 3 and report[0] == 0:
+                    x = int.from_bytes(report[1:3], "big")
+                    if 50 <= x <= 65500:
+                        settings["dpi"] = x
+                        if extended and len(report) >= 9:
+                            y = int.from_bytes(report[5:7], "big")
+                            if 50 <= y <= 65500:
+                                settings["dpi_y"] = y
+    except IO_ERRORS:
+        pass
+    return settings
+
+
 def hidpp(h, slots, identity, short=False, deadline=None):
-    """Discover device type via feature 0005, then ask only for battery status."""
+    """Discover device type, battery and optional sensor/reporting features."""
     for slot in slots:
         if deadline is not None and time.monotonic() >= deadline:
             break
 
+        limit = deadline
+
         def call(feature, fn, payload=b"", *, slot=slot):
             header = bytes((0x10 if short else 0x11, slot, feature, fn * 16 + 11))
             frame = (header + payload).ljust(7 if short else 20, bytes(1))
-            if deadline is not None and time.monotonic() >= deadline:
+            if limit is not None and time.monotonic() >= limit:
                 return b""
             if h.write(frame) != len(frame):
                 return b""
             end = time.monotonic() + 0.28
-            if deadline is not None:
-                end = min(end, deadline)
+            if limit is not None:
+                end = min(end, limit)
             while time.monotonic() < end:
                 packet = bytes(h.read(64, max(1, int(1000 * (end - time.monotonic())))))
                 if not packet:
@@ -191,7 +292,9 @@ def hidpp(h, slots, identity, short=False, deadline=None):
                     and packet[3:5] == header[2:]
                 ):
                     return b""
-                if packet[:4] == header:
+                # A keyboard type or a 125 Hz rate can be an all-zero payload.
+                # Reject an echoed feature lookup, not valid zero-valued replies.
+                if packet[:4] == header and (feature != 0 or packet != frame):
                     break
             else:
                 return b""
@@ -228,7 +331,11 @@ def hidpp(h, slots, identity, short=False, deadline=None):
             if status and 0 < status[0] <= 100:
                 level = status[0]
                 break
-        yield result(kind, title, identity + str(slot), level, "unsupported")
+        reading = result(kind, title, identity + str(slot), level, "unsupported")
+        limit = time.monotonic() + 0.16
+        if deadline is not None:
+            limit = min(deadline, limit)
+        yield replace(reading, **hidpp_settings(kind, lookup, call))
 
 
 IO_ERRORS = (OSError, ValueError, IndexError, AttributeError, OverflowError, TypeError)

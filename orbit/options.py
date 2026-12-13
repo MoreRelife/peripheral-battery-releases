@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from .artwork import DARK, stroke
-from .fonts import available_tray_font, ui_font
+from .fonts import available_tray_font, panel_font
 from .icons import battery_icon, taskbar_is_dark
 from .settings import DEFAULT_FONT, OPTIONS
 
@@ -30,7 +30,7 @@ class SettingsDialog(QWidget):
     def __init__(self, parent, values):
         super().__init__(parent)
         c = parent.colors
-        self.setFont(ui_font(14))
+        self.face = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 12, 14, 14)
         layout.setSpacing(11)
@@ -38,7 +38,7 @@ class SettingsDialog(QWidget):
         self.connections = []
         title = QLabel("设置")
         title.setContentsMargins(8, 0, 0, 0)
-        title.setFont(ui_font(16, 600))
+        self.title = title
         layout.addWidget(title)
         card = QFrame()
         card.setObjectName("options")
@@ -98,7 +98,6 @@ class SettingsDialog(QWidget):
         layout.addWidget(card, 1)
         self.error = QLabel()
         self.error.setObjectName("error")
-        self.error.setFont(ui_font(12))
         self.error.hide()
         layout.addWidget(self.error)
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
@@ -160,10 +159,12 @@ class SettingsDialog(QWidget):
         style = self.boxes["tray"].currentData()
         font_box = self.boxes["tray_font"]
         face = font_box.currentData()
-        font_box.setEnabled(style != "battery")
-        font_box.setToolTip(
-            "电量条不显示数字" if not font_box.isEnabled() else "切换后可在任务栏预览，保存后生效"
-        )
+        font_box.setToolTip("面板与托盘共用字体，保存后生效")
+        if self.face != face:
+            self.face = face
+            self.setFont(panel_font(face, 14))
+            self.title.setFont(panel_font(face, 17, 600))
+            self.error.setFont(panel_font(face, 13))
         dark = taskbar_is_dark(self.parentWidget().colors is DARK)
         background = "#24262B" if dark else "#F4F5F8"
         self.paint_sample(self.tray_sample, style, face, dark, background)

@@ -41,7 +41,7 @@ def main():
             env.pop(key, None)
     results = []
 
-    def run(name, *args, values=None, captions=None):
+    def run(name, *args, values=None, captions=None, performance=None):
         target = folder / name
         subprocess.run(
             [*entry, *args, "--output", str(target)],
@@ -62,6 +62,8 @@ def main():
                 assert data["values"] == values, (name, data)
             if captions is not None:
                 assert data["captions"] == captions, (name, data)
+            if performance is not None:
+                assert data["performance"] == performance, (name, data)
         results.append(name)
 
     pair = folder / "fixture.json"
@@ -76,16 +78,22 @@ def main():
         {"device": "keyboard", "model": "EVO80", "status": "unsupported"},
     ]
     pair.write_text(json.dumps({"readings": readings}), encoding="utf-8")
+    performance = folder / "performance-fixture.json"
+    wireless = [
+        dict(readings[0], connection="receiver", dpi=1600, polling_hz=2000, polling_source="device"),
+        dict(readings[1], connection="receiver", polling_hz=1000, polling_source="spec"),
+    ]
+    performance.write_text(json.dumps({"readings": wireless}), encoding="utf-8")
     cable = folder / "wired-fixture.json"
     wired = [
-        dict(readings[0], connection="wired", charging=True),
-        dict(readings[1], connection="wired"),
+        dict(wireless[0], connection="wired", charging=True, polling_hz=8000),
+        dict(wireless[1], connection="wired"),
     ]
     cable.write_text(json.dumps({"readings": wired}), encoding="utf-8")
     bluetooth = folder / "bluetooth-fixture.json"
     bt_pair = [
         dict(readings[0], model="Bluetooth Mouse", connection="bluetooth", detail="Windows"),
-        dict(readings[1], model="EVO80 BT2", connection="bluetooth"),
+        dict(wireless[1], model="EVO80 BT2", connection="bluetooth", polling_hz=125),
     ]
     bluetooth.write_text(json.dumps({"readings": bt_pair}), encoding="utf-8")
     for suffix, flags in (("", []), ("-dark", ["--dark"])):
@@ -100,6 +108,10 @@ def main():
             )
         run(f"pair{suffix}.png", "--render", "--input", str(pair), *flags, values=["68%", "—"])
         run(
+            f"performance{suffix}.png", "--render", "--input", str(performance), *flags,
+            values=["68%", "—"], performance=["1600 DPI  ·  回报率 2K", "标称回报率 1K"],
+        )
+        run(
             f"wired{suffix}.png",
             "--render",
             "--input",
@@ -107,6 +119,7 @@ def main():
             *flags,
             values=["68%", "—"],
             captions=["有线连接 · 充电中", "有线连接 · 未上报电量"],
+            performance=["1600 DPI  ·  回报率 8K", "标称回报率 1K"],
         )
         run(
             f"bluetooth{suffix}.png",
@@ -116,6 +129,7 @@ def main():
             *flags,
             values=["68%", "—"],
             captions=["蓝牙连接 · 13:08:05", "蓝牙连接 · 未上报电量"],
+            performance=["", "标称回报率 125 Hz"],
         )
         run(f"settings{suffix}.png", "--render", "--settings", "--input", str(pair), *flags)
     run("smoke.json", "--smoke")

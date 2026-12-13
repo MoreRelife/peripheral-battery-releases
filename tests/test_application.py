@@ -121,6 +121,45 @@ class GuiTests(unittest.TestCase):
                 a.close()
 
 
+class PanelRenderingTests(unittest.TestCase):
+    def test_display_font_at_native_and_fractional_scales(self):
+        from PySide6.QtGui import QFontMetricsF, QImage
+        from orbit.fonts import available_tray_font
+        from orbit.settings import TRAY_FONTS
+        from orbit.validation import save_widget
+
+        state = DeviceState()
+        state.accept(Observation("mouse", "ok", 100, model="超长型号 Wireless Mouse " * 3,
+                                 dpi=32000, dpi_y=16000, polling_hz=8000,
+                                 polling_source="device", connection="bluetooth"))
+        panel = Panel()
+        panel.set_devices([state])
+        self.addCleanup(panel.hide)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "panel.png"
+            for face in TRAY_FONTS:
+                selected = available_tray_font(face)
+                panel.apply_font(selected)
+                self.assertEqual(panel.typeface(17).family(), TRAY_FONTS[selected])
+                for scale in (1, 1.25, 1.5, 2):
+                    panel.apply_theme(scale >= 1.5)
+                    save_widget(panel, path, scale)
+                    image = QImage(str(path))
+                    self.assertEqual(image.width(), round(panel.width() * scale))
+                    # Model and percentage must remain separated, even at 100%.
+                    x = round((panel.M + panel.WIDTH - 32) * scale)
+                    y = round((panel.M + panel.HEADER + panel.ROW / 2) * scale)
+                    background = image.pixelColor(x, y)
+                    self.assertTrue(any(image.pixelColor(col, y) != background
+                                        for col in range(x - round(60 * scale), x)))
+                    width = QFontMetricsF(panel.typeface(32, 610)).horizontalAdvance("100")
+                    width += QFontMetricsF(panel.typeface(18, 580)).horizontalAdvance("%") + 2
+                    gap = x - round((width + 5) * scale)
+                    self.assertTrue(all(image.pixelColor(gap, row) == background
+                                        for row in range(y - round(30 * scale), y + round(8 * scale))))
+                    self.assertIn(state.model, panel.accessibleDescription())
+
+
 class PreviewTests(unittest.TestCase):
     def setUp(self):
         from orbit.application import Controller
@@ -257,16 +296,20 @@ class PreviewTests(unittest.TestCase):
             self.assertEqual(snapshot(link, link), base)
         c.dismiss()
 
-    def test_switch_to_bar_disables_font_without_erasing_selection(self):
+    def test_panel_font_stays_available_with_graphical_tray_and_rolls_back(self):
         self.c.show_settings()
         boxes = self.c.dialog.boxes
         face = boxes["tray_font"].currentData()
         boxes["tray"].setCurrentIndex(boxes["tray"].findData("battery"))
-        self.assertFalse(boxes["tray_font"].isEnabled())
+        self.assertTrue(boxes["tray_font"].isEnabled())
+        boxes["tray_font"].setCurrentIndex(boxes["tray_font"].findData("inter"))
+        self.assertEqual(self.c.panel.face, "inter")
+        self.assertEqual(self.c.dialog.face, "inter")
         boxes["tray"].setCurrentIndex(boxes["tray"].findData("meter"))
         self.assertTrue(boxes["tray_font"].isEnabled())
-        self.assertEqual(boxes["tray_font"].currentData(), face)
+        self.assertEqual(boxes["tray_font"].currentData(), "inter")
         self.c.dismiss()
+        self.assertEqual(self.c.panel.face, face)
 
     def test_successful_cache_expires_and_recovers(self):
         from orbit.state import MAX_STALE_SECONDS

@@ -3,11 +3,13 @@
 import math
 
 from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QFontMetricsF, QKeySequence, QPainter
+from PySide6.QtGui import QAction, QColor, QFontMetricsF, QIcon, QKeySequence, QPainter
 from PySide6.QtWidgets import QToolButton, QWidget
 
-from .artwork import DARK, LIGHT, draw_gauge, latin, stroke
-from .fonts import ui_font
+from .artwork import DARK, LIGHT, draw_gauge, stroke
+from .fonts import centered_text, paint_text, panel_font
+from .paths import ROOT
+from .settings import DEFAULT_FONT
 
 
 class Tool(QToolButton):
@@ -83,9 +85,10 @@ class Panel(QWidget):
     hideRequested = Signal()
     dismissRequested = Signal()
     M = 12
-    WIDTH = 374
-    HEADER = 52
-    ROW = 86
+    WIDTH = 396
+    HEADER = 56
+    ROW = 100
+    GAP = 9
     SETTINGS_HEIGHT = 382
 
     def __init__(self):
@@ -95,13 +98,16 @@ class Panel(QWidget):
         self.setWindowTitle("外设电量")
         self.setAccessibleName("外设电量")
         self.colors = LIGHT
+        self.face = None
+        self.apply_font(DEFAULT_FONT)
+        self.logo = QIcon(str(ROOT / "assets/application.ico")).pixmap(128, 128)
         self.settings_open = False
         self.refresh_button = Tool("refresh", "刷新电量  Ctrl+R", self)
         self.settings_button = Tool("settings", "设置", self)
         self.refresh_button.clicked.connect(self.refreshRequested)
         self.settings_button.clicked.connect(self.settingsRequested)
-        self.refresh_button.move(self.M + self.WIDTH - 86, self.M + 9)
-        self.settings_button.move(self.M + self.WIDTH - 48, self.M + 9)
+        self.refresh_button.move(self.M + self.WIDTH - 88, self.M + 11)
+        self.settings_button.move(self.M + self.WIDTH - 48, self.M + 11)
         self.set_devices([], scanning=True)
         for shortcut, callback in (
             ("Escape", self.dismissRequested.emit),
@@ -112,6 +118,15 @@ class Panel(QWidget):
             action.setShortcutContext(Qt.WidgetWithChildrenShortcut)
             action.triggered.connect(callback)
             self.addAction(action)
+
+    def apply_font(self, face):
+        if self.face != face:
+            self.face = face
+            self.setFont(panel_font(face, 14))
+            self.update()
+
+    def typeface(self, size, weight=450):
+        return panel_font(self.face, size, weight)
 
     def apply_theme(self, dark):
         palette = DARK if dark else LIGHT
@@ -135,7 +150,8 @@ class Panel(QWidget):
         return "正在检测外设…" if self.scanning else "未检测到支持的设备"
 
     def layout_panel(self):
-        height = self.HEADER + max(1, len(self.devices)) * self.ROW + 14
+        count = max(1, len(self.devices))
+        height = self.HEADER + count * self.ROW + (count - 1) * self.GAP + 14
         self.resize(
             self.WIDTH + 2 * self.M,
             (self.SETTINGS_HEIGHT if self.settings_open else height) + 2 * self.M,
@@ -150,9 +166,9 @@ class Panel(QWidget):
 
     def draw_row(self, p, state, cy):
         c = self.colors
-        draw_gauge(p, QPointF(58, cy), state.kind, state.percent, state.stale, c, state.connection)
-        right = self.WIDTH - 33
-        left = 101
+        draw_gauge(p, QPointF(59, cy), state.kind, state.percent, state.stale, c, state.connection)
+        right = self.WIDTH - 32
+        left = 104
         level = state.percent
         color = (
             "muted"
@@ -165,26 +181,49 @@ class Panel(QWidget):
             p.drawLine(QPointF(right - 21, cy), QPointF(right - 2, cy))
             value_left = right - 22
         else:
-            p.setFont(latin(18, 520))
+            p.setFont(self.typeface(18, 580))
             unit_width = QFontMetricsF(p.font()).horizontalAdvance("%")
-            p.drawText(QPointF(right - unit_width, cy + 10), "%")
-            p.setFont(latin(30, 570))
+            paint_text(p, QPointF(right - unit_width, cy + 10), "%")
+            p.setFont(self.typeface(32, 610))
             value_left = (
                 right - unit_width - 2 - QFontMetricsF(p.font()).horizontalAdvance(str(level))
             )
-            p.drawText(QPointF(value_left, cy + 10), str(level))
+            paint_text(p, QPointF(value_left, cy + 10), str(level))
         available = value_left - left - 10
-        p.setFont(latin(16, 590))
+        performance = state.performance
+        p.setFont(self.typeface(17, 620))
         p.setPen(QColor(c["ink"]))
-        p.drawText(
-            QPointF(left, cy - 4),
-            QFontMetricsF(p.font()).elidedText(state.model, Qt.ElideRight, available),
-        )
-        p.setFont(ui_font(13))
+        name_y = cy - (17 if performance else 5)
+        tag = state.transport_tag
+        tag_font = self.typeface(12, 580)
+        tag_width = math.ceil(QFontMetricsF(tag_font).horizontalAdvance(tag)) + 13 if tag else 0
+        metrics = QFontMetricsF(p.font())
+        title = metrics.elidedText(state.model, Qt.ElideRight, available - tag_width - (8 if tag else 0))
+        paint_text(p, QPointF(left, name_y), title)
+        if tag:
+            tag_x = left + math.ceil(metrics.horizontalAdvance(title)) + 8
+            capsule = QRectF(tag_x, name_y - 16, tag_width, 21)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(c["tag"]))
+            p.drawRoundedRect(capsule, 6, 6)
+            p.setPen(QColor(c["tag_ink"]))
+            p.setFont(tag_font)
+            centered_text(p, capsule, tag)
+        if performance:
+            p.setFont(self.typeface(14, 520))
+            p.setPen(QColor(c["muted" if state.stale and state.data else "ink"]))
+            if QFontMetricsF(p.font()).horizontalAdvance(performance) > available:
+                p.setFont(self.typeface(13, 500))
+            metrics = QFontMetricsF(p.font())
+            if metrics.horizontalAdvance(performance) > available:
+                performance = performance.replace("回报率 ", "")
+            paint_text(p, QPointF(left, cy + 6), metrics.elidedText(performance, Qt.ElideRight, available))
+        p.setFont(self.typeface(13, 470))
         p.setPen(QColor(c["muted"]))
-        p.drawText(
-            QPointF(left, cy + 18),
-            QFontMetricsF(p.font()).elidedText(state.caption, Qt.ElideRight, available),
+        paint_text(
+            p,
+            QPointF(left, cy + (28 if performance else 20)),
+            QFontMetricsF(p.font()).elidedText(state.panel_status, Qt.ElideRight, right - left),
         )
 
     def paintEvent(self, event):
@@ -203,29 +242,34 @@ class Panel(QWidget):
             if self.settings_open:
                 return
             p.setPen(QColor(c["ink"]))
-            p.setFont(ui_font(16, 600))
-            p.drawText(QPointF(23, 32), "外设电量")
+            p.setRenderHint(QPainter.SmoothPixmapTransform)
+            p.drawPixmap(QRectF(19, 16, 24, 24), self.logo, QRectF(self.logo.rect()))
+            p.setFont(self.typeface(17, 620))
+            paint_text(p, QPointF(52, 34), "外设电量")
             if self.note:
-                p.setFont(ui_font(12))
+                p.setFont(self.typeface(12))
                 p.setPen(QColor(c["muted"]))
-                p.drawText(QPointF(100, 31), self.note)
+                paint_text(p, QPointF(134, 33), self.note)
             p.setPen(Qt.NoPen)
             p.setBrush(QColor(c["control"]))
-            card = area.adjusted(14, self.HEADER, -14, -14)
-            p.drawRoundedRect(card, 14, 14)
+            card = QRectF(13, self.HEADER, self.WIDTH - 26, self.ROW)
+            p.setPen(stroke(c["line"], 0.8))
+            p.drawRoundedRect(card, 16, 16)
             if not self.devices:
                 p.setPen(QColor(c["ink"]))
-                p.setFont(ui_font(15, 500))
-                p.drawText(card.translated(0, -11), Qt.AlignCenter, self.empty_title())
+                p.setFont(self.typeface(15, 500))
+                centered_text(p, card.translated(0, -11), self.empty_title())
                 p.setPen(QColor(c["muted"]))
-                p.setFont(ui_font(13))
+                p.setFont(self.typeface(13))
                 hint = "按 Ctrl+R 重新查询" if self.failed else "接入键盘或鼠标后会自动显示"
-                p.drawText(card.translated(0, 12), Qt.AlignCenter, hint)
+                centered_text(p, card.translated(0, 12), hint)
             for i, state in enumerate(self.devices):
-                y = self.HEADER + i * self.ROW
                 if i:
-                    p.fillRect(QRectF(101, y, self.WIDTH - 133, 1), QColor(c["line"]))
-                self.draw_row(p, state, y + self.ROW / 2)
+                    card.translate(0, self.ROW + self.GAP)
+                    p.setBrush(QColor(c["control"]))
+                    p.setPen(stroke(c["line"], 0.8))
+                    p.drawRoundedRect(card, 16, 16)
+                self.draw_row(p, state, card.center().y())
 
     def changeEvent(self, event):
         if (

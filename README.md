@@ -1,14 +1,21 @@
 # 外设电量
 
-在 Windows 11 任务栏里查看鼠标和键盘电量。支持 2.4G 接收器、USB 有线和蓝牙连接，最多同时显示一只鼠标和一把键盘。
+在 Windows 11 任务栏查看鼠标和键盘电量，点击图标查看支持设备的 DPI 和回报率。支持 2.4G 接收器、USB 有线和蓝牙连接，最多同时显示一只鼠标和一把键盘。
 
-**[下载 Windows x64 免安装版 ZIP](https://github.com/MoreRelife/peripheral-battery-releases/releases/latest/download/PeripheralBattery-windows-x64.zip)**　·　[版本说明与 SHA-256](https://github.com/MoreRelife/peripheral-battery-releases/releases/latest)　·　[下载 2.9.0 源码](https://github.com/MoreRelife/peripheral-battery-releases/releases/download/v2.9.0/PeripheralBattery-2.9.0-source.zip)
+**[下载 Windows x64 免安装版 ZIP](https://github.com/MoreRelife/peripheral-battery-releases/releases/latest/download/PeripheralBattery-windows-x64.zip)**　·　[版本说明与 SHA-256](https://github.com/MoreRelife/peripheral-battery-releases/releases/latest)　·　[下载 2.10.1 源码](https://github.com/MoreRelife/peripheral-battery-releases/releases/download/v2.10.1/PeripheralBattery-2.10.1-source.zip)
 
 免登录 · 无需安装 Python · 设备查询在本机完成
 
-<img src="wired.png" alt="有线连接的浅色面板演示" width="46%"> <img src="bluetooth-dark.png" alt="蓝牙连接的深色面板演示" width="46%">
+<img src="performance.png" alt="浅色面板显示鼠标 1600 DPI、回报率 2K 和键盘标称回报率 1K" width="48%"> <img src="bluetooth-dark.png" alt="深色面板显示蓝牙连接和键盘标称回报率 125 Hz" width="48%">
 
-*以上为演示数据。实际读数取决于设备、固件及连接方式。*
+*2.10.1 界面演示。截图使用模拟数据，实际读数取决于设备、固件和连接方式。*
+
+<details>
+<summary>查看有线充电和字体设置</summary>
+
+<img src="wired.png" alt="有线鼠标的插头图标和充电状态" width="48%"> <img src="settings.png" alt="设置页可选择显示字体、托盘样式、刷新间隔和主题" width="48%">
+
+</details>
 
 ## 开始使用
 
@@ -17,6 +24,13 @@
 3. 左键打开面板，按 **Ctrl+R** 刷新。右键可以选择「设置」「使用帮助与版本」或「退出」。
 
 首次运行默认跟随系统主题，每分钟刷新一次，登录启动默认关闭。程序未做代码签名，受管理的电脑请先确认组织的运行要求。
+
+## 2.10.1 新功能
+
+- **鼠标 DPI**　面板型号下方显示当前档位。横纵轴灵敏度不同时，以 X×Y 显示。切换档位后按 **Ctrl+R** 刷新，也可以把鼠标悬停在托盘图标上查看参数。
+- **外设回报率**　1K、2K、4K、8K 分别表示 1000、2000、4000、8000 Hz。「回报率」来自设备设置，「标称回报率」来自型号规格。程序不记录鼠标移动或按键来测速，也不修改设备配置。
+- **统一字体**　在「设置 → 显示字体」中同时调整托盘数字和详情面板。内置 Manrope、Inter、HarmonyOS Sans，已安装 MiSans 的电脑也能选用它。切换后即时预览，按 Esc 撤销。
+- **连接标签**　新版面板将连接方式、设备参数和电量分开显示，改进了浅色、深色及不同屏幕缩放比例下的文字显示。
 
 ## 读懂图标
 
@@ -30,8 +44,9 @@
 
 ## 兼容性与常见问题
 
-- **ATK A9 Air** 的 2.4G 电量已实测。鼠标休眠时可能暂未回复，移动鼠标再刷新。
-- **EVO80** 的 2.4G 连接可识别，目前未取得可靠百分比。默认键位下可按住 Fn + D 查看 Esc 指示灯。
+- **ATK A9 Air** 已实测 2.4G 模式下的电量、DPI 和当前回报率。接收器标注的最高回报率可能高于当前设置。鼠标休眠时可能暂未回复，移动鼠标再刷新。
+- **EVO80** 的[标称回报率](https://www.qwertykeys.com/products/evo80)为有线和 2.4G 下 1K、蓝牙下 125 Hz。2.4G 模式暂未取得可靠电量。默认键位下可按住 Fn + D 查看 Esc 指示灯。
+- **其他键鼠**　通用电量读取支持 Windows 上报的百分比和标准 HID 电量字段，不限定品牌。部分 ATK、VXE、罗技 HID++ 鼠标和雷蛇键鼠支持额外参数查询。新增型号经过模拟测试，仍待对应真机验证。读不到的参数会隐藏，已确认的电量仍可显示。
 - 蓝牙设备请先在 Windows 中配对并连接。有线设备请使用数据线并切换到有线模式。仅接充电线时仍可能走无线。
 - 有线、蓝牙切换和图标已经过模拟测试，仍待相应键鼠实测。其他型号支持程度各异，识别设备不保证能读取电量。
 
@@ -39,13 +54,11 @@
 
 ## 更新与卸载
 
-更新前从托盘退出，完整解压新版。设置和日志存放在 `%LOCALAPPDATA%\PeripheralBattery`。卸载前请先关闭「登录时启动」并保存，再退出并删除程序目录。
+更新前从托盘退出，完整解压新版。保留原目录位置可沿用登录启动路径。更换位置前请先关闭「登录时启动」，运行新版后再按需开启。设置和日志存放在 `%LOCALAPPDATA%\PeripheralBattery`。卸载前请先关闭「登录时启动」并保存，再退出并删除程序目录。
 
 ## 正式版源码
 
-本仓库同步发布正式版源码和 Windows 程序。可以直接[浏览 2.9.0 源码](https://github.com/MoreRelife/peripheral-battery-releases/tree/source-v2.9.0)、[下载完整源码 ZIP](https://github.com/MoreRelife/peripheral-battery-releases/releases/download/v2.9.0/PeripheralBattery-2.9.0-source.zip)，也可以按[构建说明](BUILD.md)运行测试和打包。
-
-2.9.0 的应用先于源码发布。该版本发布页底部由 GitHub 自动生成的 Source code 文件只含最初的说明和演示图。需要源码时请下载 **PeripheralBattery-2.9.0-source.zip**。
+本仓库同步发布正式版源码和 Windows 程序。可以直接[浏览 2.10.1 源码](https://github.com/MoreRelife/peripheral-battery-releases/tree/v2.10.1)、[下载完整源码 ZIP](https://github.com/MoreRelife/peripheral-battery-releases/releases/download/v2.10.1/PeripheralBattery-2.10.1-source.zip)，也可以按[构建说明](BUILD.md)运行测试和打包。
 
 欢迎通过 Issues 反馈问题或通过 Pull Request 提交建议。官方主分支由维护者更新。自有代码公开供查看、下载和本地构建，未指定开源许可证。第三方组件按各自的许可使用。
 

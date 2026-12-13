@@ -127,6 +127,8 @@ class Controller(QObject):
         box.setInformativeText(
             "左键查看详情，右键打开菜单。按 Ctrl+R 刷新电量。\n\n"
             "蓝牙标识和插头分别表示蓝牙和有线连接。充电请看「充电中」。\n\n"
+            "支持的设备会显示当前 DPI 和回报率设置。1K 代表 1000 Hz。"
+            "标称回报率来自型号规格。\n\n"
             "灰色数字是上次的读数。「—」表示没有可靠读数。"
             "请先移动鼠标或轻按键盘，再刷新。\n\n"
             "设备查询在本机完成，无需登录。\n\n"
@@ -186,6 +188,8 @@ class Controller(QObject):
         previous = self.appearance
         self.appearance = self.current_theme()
         dark, _ = self.appearance
+        face = self.dialog.boxes["tray_font"].currentData() if self.dialog else self.saved_font
+        self.panel.apply_font(face)
         self.panel.apply_theme(dark)
         devices = self.visible_devices()
 
@@ -204,10 +208,9 @@ class Controller(QObject):
     def update_tray(self, devices):
         if self.closing:
             return
-        style, face = self.prefs.data["tray"], self.saved_font
+        style, face = self.prefs.data["tray"], self.panel.face
         if self.dialog is not None:
             style = self.dialog.boxes["tray"].currentData()
-            face = self.dialog.boxes["tray_font"].currentData()
         if len(devices) == 2 and self.second_tray is None:
             self.second_tray = QSystemTrayIcon(self)
             self.second_tray.setContextMenu(self.menu)

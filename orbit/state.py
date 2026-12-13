@@ -27,6 +27,10 @@ class Observation:
     identity: str = ""
     connection: str = ""
     charging: bool | None = None
+    dpi: int | None = None
+    dpi_y: int | None = None
+    polling_hz: int | None = None
+    polling_source: str = ""
 
     def __post_init__(self):
         if self.device not in ("mouse", "keyboard") or self.status not in (
@@ -47,6 +51,21 @@ class Observation:
             type(self.percent) is not int or not 0 <= self.percent <= 100
         ):
             raise ValueError("Invalid battery percentage")
+        for value in (self.dpi, self.dpi_y):
+            if value is not None and (
+                self.device != "mouse" or type(value) is not int or not 1 <= value <= 100000
+            ):
+                raise ValueError("Invalid DPI")
+        if self.dpi_y is not None and self.dpi is None:
+            raise ValueError("Missing horizontal DPI")
+        if self.polling_hz is None:
+            if self.polling_source != "":
+                raise ValueError("Missing polling rate")
+        elif (
+            type(self.polling_hz) is not int or not 1 <= self.polling_hz <= 16000
+            or self.polling_source not in ("device", "spec")
+        ):
+            raise ValueError("Invalid polling rate")
         if not all(
             isinstance(x, str) for x in (self.received_at, self.detail, self.model, self.identity)
         ):
@@ -103,6 +122,26 @@ class DeviceState:
             "receiver": "无线接收器",
             "bluetooth": "蓝牙连接",
         }.get(self.connection, "")
+
+    @property
+    def transport_tag(self):
+        if self.connection == "receiver":
+            if is_evo80(self.model) or self.model == "ATK A9 Air":
+                return "2.4G"
+            return "接收器"
+        return {"wired": "有线", "usb": "USB", "bluetooth": "蓝牙"}.get(self.connection, "")
+
+    @property
+    def panel_status(self):
+        if self.stale and self.data:
+            return self.caption
+        if self.current and self.current.status == "unsupported":
+            if self.kind == "keyboard" and is_evo80(self.model):
+                return "按住 Fn + D 查看 Esc 灯"
+            return "未上报电量"
+        if self.current and self.current.received_at:
+            return f"{self.status}  ·  {self.current.received_at}"
+        return self.status
 
     @property
     def stale(self):
@@ -168,13 +207,37 @@ class DeviceState:
         parts = [f"{self.model}  {self.value}", f"{kind} · {self.status}"]
         if self.connection_label:
             parts[1] = f"{kind} · {self.connection_label} · {self.status}"
+        performance = self.performance
+        if performance:
+            parts.append(performance)
         if self.kind == "keyboard" and is_evo80(self.model) and self.percent is None:
             parts.append("按住 Fn + D 查看 Esc 灯")
         if self.percent is not None and self.timestamp:
             parts.append(self.timestamp)
-        if self.data and self.data.detail in ("Windows", "HID Battery Strength"):
+        if self.data and self.data.detail in ("Windows", "HID Battery Strength", "HID Relative State of Charge"):
             parts.append("来源 · " + self.data.detail)
         return "\n".join(parts)
+
+    @property
+    def performance(self):
+        # Reuse only the last successful reading of the same device/transport.
+        item = self.current
+        if item and item.status in ("timeout", "error") and self.data:
+            item = self.data
+        if not item or item.status == "absent":
+            return ""
+        fields = []
+        if item.dpi is not None:
+            axes = str(item.dpi)
+            if item.dpi_y is not None and item.dpi_y != item.dpi:
+                axes += f"×{item.dpi_y}"
+            fields.append(f"{axes} DPI")
+        hz = item.polling_hz
+        if hz is not None:
+            rate = f"{hz // 1000}K" if hz % 1000 == 0 else f"{hz} Hz"
+            label = "标称回报率" if item.polling_source == "spec" else "回报率"
+            fields.append(f"{label} {rate}")
+        return "  ·  ".join(fields)
 
 
 def fixture(name="wireless"):
