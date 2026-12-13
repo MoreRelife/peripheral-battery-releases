@@ -1,0 +1,414 @@
+"""Per-device readings and tray icons with a shared popover."""
+
+import logging
+import sys
+import time
+
+from PySide6.QtCore import QAbstractNativeEventFilter, QObject, Qt, QTimer
+from PySide6.QtGui import QCursor, QGuiApplication, QIcon
+from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
+
+from . import startup
+from .fonts import available_tray_font
+from .icons import battery_icon, taskbar_is_dark
+from .options import SettingsDialog
+from .settings import Preferences
+from .state import DeviceState, Observation
+from .ui import Panel
+from .version import VERSION
+from .worker import ProbeManager
+
+log = logging.getLogger(__name__)
+
+
+class DeviceChange(QAbstractNativeEventFilter):
+    def __init__(self, timer):
+        super().__init__()
+        self.timer = timer
+
+    def nativeEventFilter(self, event_type, message):
+        if event_type == b"windows_generic_MSG":
+            from ctypes.wintypes import MSG
+
+            msg = MSG.from_address(int(message))
+            if msg.message == 0x0219 and msg.wParam in (7, 0x8000, 0x8004):
+                self.timer.start(650)
+            elif msg.message == 0x0218 and msg.wParam in (7, 18):
+                # Give Bluetooth services time to resume after system sleep.
+                self.timer.start(1500)
+        return False, 0
+
+
+class Controller(QObject):
+    def __init__(
+        self,
+        app,
+        directory,
+        show_trays=True,
+        auto_poll=True,
+        probe_timeout=5000,
+        worker_factory=ProbeManager,
+        startup_service=startup,
+    ):
+        super().__init__()
+        self.app = app
+        self.states = {kind: DeviceState() for kind in ("mouse", "keyboard")}
+
+        self.show_trays = show_trays
+        self.second_tray = None
+        self.anchor = None
+        self.last_scan = None
+        self.scan_failed = False
+        self.closing = False
+        self.dialog = None
+        self.prefs = Preferences(directory / "settings.json")
+        self.saved_font = available_tray_font(self.prefs.data["tray_font"])
+        self.panel = Panel()
+        self.startup = startup_service
+        self.worker = worker_factory(directory, self, probe_timeout)
+        self.worker.readingReady.connect(self.received)
+        self.worker.busyChanged.connect(self.set_busy)
+        self.panel.refreshRequested.connect(self.worker.refresh)
+        self.panel.settingsRequested.connect(self.show_settings)
+        self.panel.focusLost.connect(self.panel.hide)
+        self.panel.hideRequested.connect(self.hide_panel)
+        self.panel.dismissRequested.connect(self.dismiss)
+
+        self.tray = QSystemTrayIcon(self)
+        self.menu = QMenu()
+        self.heading = self.menu.addAction("外设电量")
+        self.heading.setEnabled(False)
+        self.menu.addAction("显示电量", self.show_panel)
+        self.refresh_action = self.menu.addAction("立即刷新", self.worker.refresh)
+        self.menu.addAction("设置", self.show_settings)
+        self.menu.addAction("使用帮助与版本", self.show_help)
+        self.menu.addSeparator()
+        self.menu.addAction("退出", app.quit)
+        self.tray.setContextMenu(self.menu)
+        self.tray.activated.connect(self.activated)
+        self.hotplug = QTimer(self)
+        self.hotplug.setSingleShot(True)
+        self.hotplug.timeout.connect(self.rescan)
+        self.hotplug_filter = None
+        self.timer = QTimer(self)
+        self.timer.setInterval(self.prefs.data["interval"] * 1000)
+        self.timer.timeout.connect(self.worker.refresh)
+        self.app.styleHints().colorSchemeChanged.connect(self.check_theme)
+        self.wake_timer = QTimer(self)
+        self.wake_timer.timeout.connect(self.check_mouse_activity)
+        self.cursor_position = QCursor.pos()
+        self.next_mouse_retry = 0
+        self.activity_until = 0
+        self.next_burst = 0
+        self.auto_poll = auto_poll
+        self.appearance = None
+        self.paint()
+        if show_trays:
+            if not QSystemTrayIcon.isSystemTrayAvailable():
+                raise RuntimeError("系统托盘暂不可用")
+            if self.prefs.data["startup"] and self.startup.is_enabled():
+                try:
+                    self.startup.set_enabled(True)
+                except OSError:
+                    log.exception("Cannot update startup path")
+            self.tray.show()
+        if auto_poll:
+            if sys.platform == "win32":
+                self.hotplug_filter = DeviceChange(self.hotplug)
+                app.installNativeEventFilter(self.hotplug_filter)
+            self.timer.start()
+            QTimer.singleShot(0, self.worker.refresh)
+        app.aboutToQuit.connect(self.shutdown)
+
+    def show_help(self):
+        box = QMessageBox()
+        box.setWindowTitle("使用帮助")
+        box.setText(f"外设电量  {VERSION}")
+        box.setInformativeText(
+            "左键查看详情，右键打开菜单。按 Ctrl+R 刷新电量。\n\n"
+            "蓝牙标识和插头分别表示蓝牙和有线连接。充电请看「充电中」。\n\n"
+            "灰色数字是上次的读数。「—」表示没有可靠读数。"
+            "请先移动鼠标或轻按键盘，再刷新。\n\n"
+            "设备查询在本机完成，无需登录。\n\n"
+            "使用 HarmonyOS Sans 字体和 Qt、PySide6、Shiboken6（LGPLv3）。"
+            "许可与库源码见程序目录中的 THIRD_PARTY.txt。"
+        )
+        box.setStandardButtons(QMessageBox.Ok)
+        box.button(QMessageBox.Ok).setText("关闭")
+        box.exec()
+
+    def rescan(self):
+        if not self.closing:
+            if self.worker.busy:
+                self.hotplug.start(500)
+            else:
+                self.worker.refresh()
+
+    def visible_devices(self):
+        return [s for s in self.states.values() if s.current and s.current.status != "absent"]
+
+    def check_mouse_activity(self):
+        now = time.monotonic()
+        position = QCursor.pos()
+        if position != self.cursor_position:
+            self.cursor_position = position
+            # Another mouse can move while the monitored receiver sleeps.
+            # Limit retries to one short burst per 30 seconds in that case.
+            if now >= self.next_burst:
+                self.activity_until = now + 7
+                self.next_burst = now + 30
+        if (
+            self.states["mouse"].stale
+            and now < self.activity_until
+            and now >= self.next_mouse_retry
+        ):
+            self.next_mouse_retry = now + 2
+            self.worker.refresh()
+
+    def current_theme(self):
+        system_dark = self.app.styleHints().colorScheme() == Qt.ColorScheme.Dark
+        theme = (
+            self.dialog.boxes["theme"].currentData() if self.dialog else self.prefs.data["theme"]
+        )
+        return theme == "dark" or (theme == "system" and system_dark), taskbar_is_dark(system_dark)
+
+    def check_theme(self):
+        if self.current_theme() != self.appearance:
+            self.paint()
+
+    def set_busy(self, busy):
+        self.refresh_action.setEnabled(not busy)
+        self.panel.refresh_button.set_busy(busy)
+
+    def paint(self):
+        if self.closing:
+            return
+        previous = self.appearance
+        self.appearance = self.current_theme()
+        dark, _ = self.appearance
+        self.panel.apply_theme(dark)
+        devices = self.visible_devices()
+
+        height = self.panel.height()
+        self.panel.set_devices(
+            devices, self.worker.busy, scanning=self.last_scan is None, failed=self.scan_failed
+        )
+        if self.panel.height() != height and self.panel.isVisible():
+            self.position_panel()
+        if self.dialog:
+            self.dialog.apply_theme(self.panel.colors)
+            self.dialog.set_devices(devices, refresh=previous != self.appearance)
+        self.heading.setText(" · ".join(s.model for s in devices) or "外设电量")
+        self.update_tray(devices)
+
+    def update_tray(self, devices):
+        if self.closing:
+            return
+        style, face = self.prefs.data["tray"], self.saved_font
+        if self.dialog is not None:
+            style = self.dialog.boxes["tray"].currentData()
+            face = self.dialog.boxes["tray_font"].currentData()
+        if len(devices) == 2 and self.second_tray is None:
+            self.second_tray = QSystemTrayIcon(self)
+            self.second_tray.setContextMenu(self.menu)
+            self.second_tray.activated.connect(self.activated)
+        if len(devices) < 2 and self.second_tray is not None:
+            self.second_tray.hide()
+            self.second_tray.deleteLater()
+            self.second_tray = None
+            self.anchor = None
+        if not devices:
+            self.tray.setIcon(QIcon(self.app.windowIcon()))
+            self.tray.setToolTip(self.panel.empty_title())
+        for tray, state in zip((self.tray, self.second_tray), devices):
+            icon = battery_icon(
+                style, state.percent, state.stale, self.appearance[1], face, state.kind, state.connection
+            )
+            if tray.icon().cacheKey() != icon.cacheKey():
+                tray.setIcon(icon)
+            tooltip = state.tooltip()
+            if tray.toolTip() != tooltip:
+                tray.setToolTip(tooltip)
+            if self.show_trays and tray is self.second_tray and not tray.isVisible():
+                tray.show()
+
+    def received(self, reading):
+        if self.closing:
+            return
+        self.last_scan = time.monotonic()
+        self.scan_failed = isinstance(reading, Observation) and reading.detail == "scan-failed"
+        if isinstance(reading, list):
+            batch = reading
+        elif self.scan_failed:
+            devices = self.visible_devices()
+            if not devices:
+                self.paint()
+                if self.auto_poll:
+                    self.hotplug.start(5000)
+                return
+            batch = [
+                Observation(
+                    s.kind,
+                    reading.status,
+                    model=s.current.model,
+                    identity=s.current.identity,
+                    connection=s.current.connection,
+                )
+                for s in devices
+            ]
+        else:
+            batch = [reading]
+        for item in batch:
+            state = self.states[item.device]
+            if not state.current or (state.current.status, state.current.identity) != (
+                item.status,
+                item.identity,
+            ):
+                log.info("device=%s status=%s", item.device, item.status)
+            state.accept(item)
+        mouse = self.states["mouse"]
+        if (
+            self.auto_poll
+            and mouse.current
+            and mouse.current.connection not in ("wired", "usb")
+            and mouse.current.status in ("timeout", "error")
+        ):
+            if not self.wake_timer.isActive():
+                self.wake_timer.start(400)
+        else:
+            self.wake_timer.stop()
+            self.cursor_position = QCursor.pos()
+            self.activity_until = self.next_burst = 0
+            self.next_mouse_retry = 0
+        self.paint()
+
+    def activated(self, reason):
+        if reason == QSystemTrayIcon.Trigger:
+            self.anchor = self.sender()
+            if self.panel.isVisible():
+                self.hide_panel()
+            else:
+                self.show_panel()
+
+    def position_panel(self):
+        screen = QGuiApplication.screenAt(QCursor.pos()) or self.app.primaryScreen()
+        area = screen.availableGeometry()
+        anchor = (self.anchor or self.tray).geometry()
+        x = (
+            anchor.center().x() if not anchor.isEmpty() else QCursor.pos().x()
+        ) - self.panel.width() // 2
+        x = max(area.left(), min(x, area.right() - self.panel.width()))
+        y = max(area.top(), area.bottom() - self.panel.height())
+        self.panel.move(x, y)
+
+    def show_panel(self):
+        self.check_theme()
+        self.position_panel()
+        self.panel.show()
+        self.panel.raise_()
+        self.panel.activateWindow()
+        if not self.dialog:
+            self.panel.setFocus()
+        if self.last_scan is None or time.monotonic() - self.last_scan >= 3:
+            self.worker.refresh()
+
+    def hide_panel(self):
+        if self.dialog:
+            self.dialog.finish()
+        self.panel.hide()
+
+    def dismiss(self):
+        if self.dialog:
+            self.dialog.finish()
+        else:
+            self.panel.hide()
+
+    def show_settings(self):
+        if not self.panel.isVisible():
+            self.show_panel()
+        if self.dialog:
+            return
+        values = {**self.prefs.data, "startup": self.startup.is_enabled()}
+        self.open_options(values)
+
+    def open_options(self, values):
+        self.panel.show_options(True)
+        self.position_panel()
+        self.dialog = SettingsDialog(self.panel, values)
+        self.dialog.previewChanged.connect(self.paint)
+        self.dialog.saveRequested.connect(self.save_settings)
+        self.dialog.finished.connect(self.settings_closed)
+        margin = self.panel.M
+        self.dialog.setGeometry(self.panel.rect().adjusted(margin, margin, -margin, -margin))
+        self.dialog.show()
+        self.dialog.boxes["interval"].setFocus()
+
+    def save_settings(self, changes):
+        old = self.startup.is_enabled()
+        changed = old != changes["startup"]
+        try:
+            if changed:
+                self.startup.set_enabled(changes["startup"])
+            self.prefs.update(changes)
+        except (OSError, ValueError):
+            if changed:
+                try:
+                    self.startup.set_enabled(old)
+                except OSError:
+                    log.exception("Cannot roll back startup preference")
+            log.exception("Cannot save settings")
+            self.dialog.error.setText("设置未保存，请检查当前用户目录的写入权限。")
+            self.dialog.error.show()
+            return
+        self.saved_font = available_tray_font(self.prefs.data["tray_font"])
+        self.timer.setInterval(changes["interval"] * 1000)
+        self.dialog.finish()
+
+    def settings_closed(self):
+        self.dialog.deleteLater()
+        self.dialog = None
+        self.paint()
+        self.panel.show_options(False)
+        self.position_panel()
+        self.panel.setFocus()
+
+    def shutdown(self):
+        if self.closing:
+            return
+        self.closing = True
+        self.timer.stop()
+        self.app.styleHints().colorSchemeChanged.disconnect(self.check_theme)
+        self.wake_timer.stop()
+        self.hotplug.stop()
+        if self.hotplug_filter is not None:
+            self.app.removeNativeEventFilter(self.hotplug_filter)
+            self.hotplug_filter = None
+        if self.second_tray:
+            self.second_tray.hide()
+        self.worker.shutdown()
+        self.tray.hide()
+        self.panel.hide()
+
+
+def run(directory, background=False):
+    from .fonts import load_fonts
+    from .instance import Instance
+    from .paths import ROOT
+
+    app = QApplication(sys.argv)
+    app.setApplicationName("外设电量")
+    app.setApplicationVersion(VERSION)
+    app.setOrganizationName("PeripheralBattery")
+    app.setWindowIcon(QIcon(str(ROOT / "assets/application.ico")))
+    app.setQuitOnLastWindowClosed(False)
+    load_fonts()
+    instance = Instance(directory, lambda: controller.show_panel())
+    if not instance.claim(show=not background):
+        return 0
+    try:
+        controller = Controller(app, directory)
+        if not background:
+            QTimer.singleShot(0, controller.show_panel)
+        return app.exec()
+    finally:
+        instance.close()

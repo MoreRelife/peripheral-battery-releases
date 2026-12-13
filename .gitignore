@@ -1,0 +1,26 @@
+# Local installation and release artifacts
+/_internal/
+/*.exe
+*.spec
+*.zip
+/build/
+/dist/
+# Machine-specific handoff and runtime state
+settings.json
+application.log*
+instance.lock
+/queries/
+*.trace.txt
+*.error.txt
+.env
+.env.*
+# Python and editor caches
+__pycache__/
+*.py[cod]
+.venv/
+.ruff_cache/
+.pytest_cache/
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
