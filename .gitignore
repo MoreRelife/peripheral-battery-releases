@@ -5,11 +5,20 @@
 *.zip
 /build/
 /dist/
+/work/
+/outputs/
+*.zip.sha256
 # Machine-specific handoff and runtime state
 settings.json
 application.log*
 instance.lock
 /queries/
+/local-settings/
+/live.json
+/live.png
+/A7X-*.json
+/A7X-*.csv
+/A7X-*.png
 *.trace.txt
 *.error.txt
 .env

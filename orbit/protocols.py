@@ -119,6 +119,150 @@ def mchose(h, vid):
                 return r[11] ^ 255
 
 
+@contextmanager
+def a7x_session(tag):
+    """Serialize this app's independent probes of one receiver, across processes."""
+    import os
+
+    if os.name != "nt":
+        yield
+        return
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateMutexW.argtypes = [c.c_void_p, w.BOOL, w.LPCWSTR]
+    kernel.CreateMutexW.restype = w.HANDLE
+    kernel.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
+    kernel.WaitForSingleObject.restype = w.DWORD
+    kernel.ReleaseMutex.argtypes = [w.HANDLE]
+    kernel.CloseHandle.argtypes = [w.HANDLE]
+    mutex = kernel.CreateMutexW(None, False, "Local\\PeripheralBattery-A7X-" + tag)
+    if not mutex:
+        raise c.WinError(c.get_last_error())
+    try:
+        # WAIT_ABANDONED also grants ownership after a terminated worker.
+        if kernel.WaitForSingleObject(mutex, 3000) not in (0, 0x80):
+            raise TimeoutError("A7X receiver busy")
+        try:
+            yield
+        finally:
+            kernel.ReleaseMutex(mutex)
+    finally:
+        kernel.CloseHandle(mutex)
+
+
+_A7X_LONG_CHARGE = b"\x12\xf9" + b"\xff" * 63
+_A7X_SHORT_CHARGE = b"\x11\xf9" + b"\xff" * 19
+
+
+def mchose_a7x(h, *, deadline=None, after_profile=False):
+    # The 3837:1009 receiver accepts the same battery GET on two feature
+    # reports. Both share a reply buffer with the profile GET.
+    sizes = report_lengths(h.get_report_descriptor(), 0xB0)
+    if sizes.get(0x12) != 65:
+        return None
+    fallback = _A7X_SHORT_CHARGE if sizes.get(0x11) == 21 else _A7X_LONG_CHARGE
+    # Once the profile is confirmed the receiver is awake. Read the short
+    # reply sooner, before an unrelated driver can replace it. If it still
+    # collides, switch back to the long report on a different cadence.
+    # Leave time even for four settings reads: 0.88 + 2.05 + 0.82 = 3.75 s.
+    attempts = ((fallback, 0.32), (_A7X_LONG_CHARGE, 0.50)) if after_profile else (
+        (_A7X_LONG_CHARGE, 0.28), (fallback, 0.60)
+    )
+    for query, delay in attempts:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining < 0.24:
+                break
+            delay = min(delay, remaining)
+        try:
+            if h.send_feature_report(query) != len(query):
+                continue
+            time.sleep(delay)
+            reply = bytes(h.get_feature_report(query[0], len(query)))
+        except OSError:
+            continue
+        if len(reply) != len(query) or reply[:2] != query[:2] or reply == query:
+            continue
+        vendor = int.from_bytes(reply[2:4], "little") ^ 0xFFFF
+        product = int.from_bytes(reply[4:6], "little") ^ 0xFFFF
+        level = reply[11] ^ 0xFF
+        # The paired A7X reports 4011, distinct from the USB receiver ID.
+        if (vendor, product) == (0x3837, 0x4011) and level <= 100:
+            return level
+    return None
+
+
+_A7X_CONFIG_GET = b"\x12\x98" + b"\xff" * 63  # inverted 0x67, no profile switch
+_A7X_HZ = (125, 500, 1000, 2000, 4000, 8000)
+
+
+def _a7x_active_settings(reply):
+    if len(reply) != 65 or reply[:2] != _A7X_CONFIG_GET[:2]:
+        return None
+    # PID 1009 is the A7X receiver. Payload byte 1 describes the cable,
+    # byte 2 the active receiver. The rate and stage are zero-based.
+    profile, link, count = (reply[i] ^ 0xFF for i in (2, 4, 18))
+    slot, rate = link & 15, link >> 4
+    if not 0 <= slot < count <= 6 or rate >= len(_A7X_HZ):
+        return None
+
+    def axis(offset):
+        start = 2 + offset + slot * 2
+        return int.from_bytes(reply[start:start + 2], "little") ^ 0xFFFF
+
+    x = axis(4)
+    y = axis(51) if reply[52] ^ 0xFF else x
+    if not (50 <= x <= 42000 and 50 <= y <= 42000):
+        return None
+    return profile, slot, count, x, y, _A7X_HZ[rate]
+
+
+def a7x_settings(h, *, deadline=None):
+    # Only compare valid replies from this scan. A shared-buffer echo or
+    # unrelated packet is not a new setting. A different *valid* snapshot
+    # replaces the candidate, so alternating profiles cannot be confirmed.
+    if report_lengths(h.get_report_descriptor(), 0xB0).get(0x12) != 65:
+        return {}
+    previous = None
+    stop = time.monotonic() + 2.35
+    if deadline is not None:
+        stop = min(stop, deadline)
+    for delay in (0.45, 0.45, 0.55, 0.60):
+        if time.monotonic() + delay > stop:
+            break
+        try:
+            if h.send_feature_report(_A7X_CONFIG_GET) != 65:
+                break
+            time.sleep(delay)
+            current = _a7x_active_settings(bytes(h.get_feature_report(0x12, 65)))
+        except OSError:
+            continue
+        if current is None:
+            continue
+        if current == previous:
+            _, _, _, x, y, hz = current
+            return dict(dpi=x, dpi_y=y, polling_hz=hz, polling_source="device")
+        previous = current
+    return {}
+
+
+def rs7_polling_hz(h):
+    # USB 373B:1318 has unnumbered 384-byte reports. hidapi includes
+    # a leading zero ID on writes only. GET keyboard value, custom channel 46.
+    desc = h.get_report_descriptor()
+    if any(report_lengths(desc, tag) != {0: 385} for tag in (0x80, 0x90)):
+        return None
+    request = b"\x00\x02\x96\x46".ljust(385, b"\x00")
+    if h.write(request) != len(request):
+        return None
+    reply = bytes(h.read(385, 400))
+    if len(reply) != 384 or reply[:3] != request[1:4] or reply == request[1:]:
+        return None
+    return {0: 8000, 1: 4000, 2: 2000, 3: 1000}.get(reply[3])
+
+
 def rog(h, rid, sub, offset, scale):
     length = report_lengths(h.get_report_descriptor(), 0x90).get(rid, 0)
     if 12 <= length <= 128:
@@ -220,6 +364,7 @@ READERS = {
     "evision": evision,
     "glw": glw,
     "mchose": mchose,
+    "mchose_a7x": mchose_a7x,
     "rog": rog,
 }
 

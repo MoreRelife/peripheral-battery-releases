@@ -17,6 +17,7 @@ from orbit.icons import (
     INK,
     SIZES,
     battery_icon,
+    meter_rect,
     number_bounds,
     number_path,
     taskbar_is_dark,
@@ -80,10 +81,7 @@ class TrayTests(unittest.TestCase):
                     self.assertTrue(0 <= bounds.left() < bounds.right() <= size)
                     self.assertTrue(0 <= bounds.top() < bounds.bottom() <= size)
                     if style == "meter":
-                        self.assertLess(
-                            bounds.bottom(),
-                            size - round(size / 16) - max(1.5, round(1.7 * size / 16)),
-                        )
+                        self.assertGreaterEqual(meter_rect(size).top() - bounds.bottom(), 1)
 
     def test_ring_gap_at_every_charge_level(self):
         from PySide6.QtCore import QPointF
@@ -196,6 +194,64 @@ class TrayTests(unittest.TestCase):
             self.assertEqual(prefs.data["tray"], "meter")
             prefs.set("tray", "meter")
             self.assertEqual(Preferences(path).data["tray"], "meter")
+
+    def test_meter_cap_and_track_on_both_monitors(self):
+        for size, cap, width, height in ((16, 8, 14, 3), (20, 9, 18, 4)):
+            bar = meter_rect(size)
+            self.assertEqual((bar.width(), bar.height()), (width, height))
+            self.assertEqual(bar.center().x(), size / 2)
+            for value in range(101):
+                for face in ("manrope", "inter", "harmony"):
+                    glyphs = number_bounds(str(value), size, "meter", face)
+                    self.assertLessEqual(glyphs.height(), cap + 0.001)
+                    self.assertGreaterEqual(bar.top() - glyphs.bottom(), 1.99)
+
+    def test_a_meter_position_and_original_usb_keyboard(self):
+        from PySide6.QtGui import QColor
+
+        for size, top, height in ((16, 12, 3), (20, 15, 4)):
+            self.assertEqual((meter_rect(size).top(), meter_rect(size).height()), (top, height))
+            for dark in (True, False):
+                mouse = battery_icon("meter", 90, False, dark, "manrope", "mouse", "receiver")
+                self.assertEqual(mouse.pixmap(size, size).toImage().pixelColor(size // 2, top + 1),
+                                 QColor("#5DDD91" if dark else "#16824C"))
+                keyboard = battery_icon("meter", None, False, dark, "manrope", "keyboard", "wired")
+                reference = battery_icon("meter", None, True, dark, "manrope", "keyboard", "wired")
+                self.assertEqual(keyboard.pixmap(size, size).toImage(),
+                                 reference.pixmap(size, size).toImage())
+
+    def test_meter_fill_is_proportional_instead_of_rounding_up_to_a_full_bar(self):
+        from orbit.icons import METER_TRACK
+        from PySide6.QtGui import QColor
+        for size in (16, 20, 24, 32):
+            rect = meter_rect(size)
+            row = int(rect.center().y())
+            for dark in (True, False):
+                track = QColor(METER_TRACK[dark])
+                for level in (0, 1, 10, 15, 50, 89, 90, 99, 100):
+                    image = battery_icon("meter", level, False, dark).pixmap(size, size).toImage()
+                    pixels = [image.pixelColor(x, row) for x in range(int(rect.left()), int(rect.right()))]
+                    filled = sum(abs(c.green()-track.green()) + abs(c.red()-track.red()) > 15 for c in pixels)
+                    self.assertLessEqual(abs(filled - rect.width() * level / 100), 1)
+                    if level < 100:
+                        self.assertLess(filled, rect.width())
+
+    def test_powered_keyboard_has_distinct_keys_at_small_sizes(self):
+        from itertools import groupby
+        for size in SIZES:
+            for dark in (True, False):
+                icon = battery_icon("meter", None, False, dark, "manrope", "keyboard", "wired")
+                img = icon.pixmap(size, size).toImage()
+                counts = []
+                for y in range(size):
+                    pixels = [img.pixelColor(x, y) for x in range(size)]
+                    ink = (c.alpha() >= 128 and abs(c.blue()-c.red()) < 20 for c in pixels)
+                    counts.append(sum(1 for present, _ in groupby(ink) if present))
+                # The keyboard has two sides, two rows of four keys and a space bar.
+                self.assertGreaterEqual(counts.count(6), 2, (size, counts))
+                self.assertIn(3, counts, (size, counts))
+                blue = [img.pixelColor(x, y) for y in range(size) for x in range(size)]
+                self.assertTrue(any(c.alpha() > 200 and c.blue()-c.red() > 70 for c in blue))
 
 
 if __name__ == "__main__":

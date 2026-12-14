@@ -7,14 +7,14 @@ from PySide6.QtGui import QColor, QImage, QPainter
 
 from .fonts import available_tray_font, ui_font
 from .icons import battery_icon
-from .settings import OPTIONS
+from .settings import OPTIONS, Preferences
 
 
 def render_tray_preview(path):
     modes = (("receiver", "2.4G"), ("wired", "有线"), ("bluetooth", "蓝牙"))
     image = QImage(800, 384 * len(modes), QImage.Format_ARGB32)
     p = QPainter(image)
-    face = available_tray_font("misans")
+    face = available_tray_font(Preferences().data["tray_font"])
     styles = next(items for key, _, items in OPTIONS if key == "tray")
     rows = [(title, style, 68) for title, style in styles] + [("未读到电量", "meter", None)]
     for (index, (connection, label)), dark in product(enumerate(modes), (False, True)):

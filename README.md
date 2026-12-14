@@ -1,10 +1,23 @@
 # 外设电量
 
-在 Windows 11 任务栏查看鼠标和键盘电量，点击图标查看支持设备的 DPI 和回报率。支持 2.4G 接收器、USB 有线和蓝牙连接，最多同时显示一只鼠标和一把键盘。
+在 Windows 任务栏查看鼠标和键盘的电量、连接方式、DPI 和回报率。支持 2.4G 接收器、USB 有线和蓝牙连接，最多同时显示一只鼠标和一把键盘。设备查询在本机完成，无需登录。
 
-**[下载 Windows x64 免安装版 ZIP](https://github.com/MoreRelife/peripheral-battery-releases/releases/latest/download/PeripheralBattery-windows-x64.zip)**　·　[版本说明与 SHA-256](https://github.com/MoreRelife/peripheral-battery-releases/releases/latest)　·　[下载 2.10.1 源码](https://github.com/MoreRelife/peripheral-battery-releases/releases/download/v2.10.1/PeripheralBattery-2.10.1-source.zip)
+## 下载与版本选择
 
-免登录 · 无需安装 Python · 设备查询在本机完成
+**新版 `2.10.1+a7x.rs7.10` 仅提供源码，尚未发布对应的 Windows 免安装包。** GitHub 的「Code → Download ZIP」下载的是源码，解压后需要先构建才能运行 EXE。
+
+| 你想使用的版本 | 获取方式 |
+| --- | --- |
+| 新版 `2.10.1+a7x.rs7.10`，包含 A7X Ultra、RS7 Air 适配和任务栏遮挡修复 | [下载 main 源码](https://github.com/MoreRelife/peripheral-battery-releases/archive/refs/heads/main.zip) · [按步骤构建 Windows x64 程序](BUILD.md) |
+| 正式版 `v2.10.1`，解压即用，无需 Python，未包含上述更新 | [下载 Windows x64 免安装版](https://github.com/MoreRelife/peripheral-battery-releases/releases/download/v2.10.1/PeripheralBattery-windows-x64.zip) · [版本说明与 SHA-256](https://github.com/MoreRelife/peripheral-battery-releases/releases/tag/v2.10.1) |
+
+## 新版源码的改动
+
+- **迈从 MCHOSE A7X Ultra**　识别 2.4G 接收器，显示电量、当前 DPI 和回报率。电量与参数查询排队执行，读数缺失时自动补查。灰色数字表示上次确认的读数，最多保留 15 分钟。
+- **RS7 Air PIKACHU Edition**　有线连接时显示 USB 供电和当前回报率，托盘使用带蓝色插头的键盘图标。
+- **面板位置**　根据托盘图标所在屏幕的工作区和任务栏边界定位。识别第二台设备或打开设置时，面板在原屏幕向上展开，避免底部被任务栏遮挡。
+
+## 正式版 v2.10.1 界面预览
 
 <img src="performance.png" alt="浅色面板显示鼠标 1600 DPI、回报率 2K 和键盘标称回报率 1K" width="48%"> <img src="bluetooth-dark.png" alt="深色面板显示蓝牙连接和键盘标称回报率 125 Hz" width="48%">
 
@@ -19,7 +32,7 @@
 
 ## 开始使用
 
-1. 下载上面的 ZIP，右键选择 **全部解压**。将整个「外设电量」文件夹放到固定位置。
+1. 下载正式版的 Windows 免安装 ZIP，或按[构建说明](BUILD.md)生成新版程序 ZIP，然后右键选择 **全部解压**。将整个「外设电量」文件夹放到固定位置。
 2. 双击 **外设电量.exe**。在任务栏右下角查看图标，找不到时展开隐藏图标。
 3. 左键打开面板，按 **Ctrl+R** 刷新。右键可以选择「设置」「使用帮助与版本」或「退出」。
 
@@ -56,9 +69,9 @@
 
 更新前从托盘退出，完整解压新版。保留原目录位置可沿用登录启动路径。更换位置前请先关闭「登录时启动」，运行新版后再按需开启。设置和日志存放在 `%LOCALAPPDATA%\PeripheralBattery`。卸载前请先关闭「登录时启动」并保存，再退出并删除程序目录。
 
-## 正式版源码
+## 源码与许可
 
-本仓库同步发布正式版源码和 Windows 程序。可以直接[浏览 2.10.1 源码](https://github.com/MoreRelife/peripheral-battery-releases/tree/v2.10.1)、[下载完整源码 ZIP](https://github.com/MoreRelife/peripheral-battery-releases/releases/download/v2.10.1/PeripheralBattery-2.10.1-source.zip)，也可以按[构建说明](BUILD.md)运行测试和打包。
+[浏览正式版 v2.10.1 源码](https://github.com/MoreRelife/peripheral-battery-releases/tree/v2.10.1) · [下载正式版源码 ZIP](https://github.com/MoreRelife/peripheral-battery-releases/releases/download/v2.10.1/PeripheralBattery-2.10.1-source.zip) · [查看 main 分支的构建说明](BUILD.md)
 
 欢迎通过 Issues 反馈问题或通过 Pull Request 提交建议。官方主分支由维护者更新。自有代码公开供查看、下载和本地构建，未指定开源许可证。第三方组件按各自的许可使用。
 

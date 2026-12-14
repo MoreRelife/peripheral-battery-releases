@@ -12,6 +12,7 @@ from . import startup
 from .fonts import available_tray_font
 from .icons import battery_icon, taskbar_is_dark
 from .options import SettingsDialog
+from .placement import panel_position
 from .settings import Preferences
 from .state import DeviceState, Observation
 from .ui import Panel
@@ -73,6 +74,9 @@ class Controller(QObject):
         self.panel.focusLost.connect(self.panel.hide)
         self.panel.hideRequested.connect(self.hide_panel)
         self.panel.dismissRequested.connect(self.dismiss)
+        for screen in app.screens():
+            self.watch_screen(screen)
+        app.screenAdded.connect(self.watch_screen)
 
         self.tray = QSystemTrayIcon(self)
         self.menu = QMenu()
@@ -98,6 +102,7 @@ class Controller(QObject):
         self.wake_timer.timeout.connect(self.check_mouse_activity)
         self.cursor_position = QCursor.pos()
         self.next_mouse_retry = 0
+        self.partial_retry_at = None
         self.activity_until = 0
         self.next_burst = 0
         self.auto_poll = auto_poll
@@ -159,11 +164,14 @@ class Controller(QObject):
             if now >= self.next_burst:
                 self.activity_until = now + 7
                 self.next_burst = now + 30
+        mouse = self.states["mouse"]
+        retry_due = self.partial_retry_at is not None and now >= self.partial_retry_at
         if (
-            self.states["mouse"].stale
-            and now < self.activity_until
-            and now >= self.next_mouse_retry
+            (mouse.stale or mouse.needs_settings)
+            and (retry_due or now < self.activity_until)
+            and now >= self.next_mouse_retry and not self.worker.busy
         ):
+            self.partial_retry_at = None
             self.next_mouse_retry = now + 2
             self.worker.refresh()
 
@@ -256,6 +264,7 @@ class Controller(QObject):
                     model=s.current.model,
                     identity=s.current.identity,
                     connection=s.current.connection,
+                    usb_powered=s.current.usb_powered,
                 )
                 for s in devices
             ]
@@ -263,23 +272,33 @@ class Controller(QObject):
             batch = [reading]
         for item in batch:
             state = self.states[item.device]
+            missing_before = state.needs_settings
             if not state.current or (state.current.status, state.current.identity) != (
                 item.status,
                 item.identity,
             ):
                 log.info("device=%s status=%s", item.device, item.status)
             state.accept(item)
+            if state.is_a7x_receiver and state.needs_settings != missing_before:
+                log.info("device=mouse settings=%s", "pending" if state.needs_settings else "confirmed")
         mouse = self.states["mouse"]
         if (
             self.auto_poll
             and mouse.current
             and mouse.current.connection not in ("wired", "usb")
-            and mouse.current.status in ("timeout", "error")
+            and (mouse.current.status in ("timeout", "error") or mouse.needs_settings)
         ):
             if not self.wake_timer.isActive():
+                # One automatic rescan per incomplete run, even when the
+                # pointer is still. Never re-arm on every failed rescan.
+                if mouse.is_a7x_receiver:
+                    self.partial_retry_at = self.last_scan + 1.2
                 self.wake_timer.start(400)
+            if not mouse.is_a7x_receiver:
+                self.partial_retry_at = None
         else:
             self.wake_timer.stop()
+            self.partial_retry_at = None
             self.cursor_position = QCursor.pos()
             self.activity_until = self.next_burst = 0
             self.next_mouse_retry = 0
@@ -293,16 +312,28 @@ class Controller(QObject):
             else:
                 self.show_panel()
 
+    def watch_screen(self, screen):
+        screen.availableGeometryChanged.connect(self.work_area_changed)
+
+    def work_area_changed(self):
+        if not self.closing and self.panel.isVisible() and self.panel.screen() == self.sender():
+            self.position_panel()
+
     def position_panel(self):
-        screen = QGuiApplication.screenAt(QCursor.pos()) or self.app.primaryScreen()
-        area = screen.availableGeometry()
-        anchor = (self.anchor or self.tray).geometry()
-        x = (
-            anchor.center().x() if not anchor.isEmpty() else QCursor.pos().x()
-        ) - self.panel.width() // 2
-        x = max(area.left(), min(x, area.right() - self.panel.width()))
-        y = max(area.top(), area.bottom() - self.panel.height())
-        self.panel.move(x, y)
+        if self.panel.isVisible():
+            # A delayed scan or settings change must not follow the mouse
+            # to another monitor while the panel is already open.
+            point = self.panel.geometry().center()
+            screen = self.panel.screen()
+        else:
+            icon = (self.anchor or self.tray).geometry()
+            point = icon.center()
+            screen = None if icon.isEmpty() else QGuiApplication.screenAt(point)
+            if screen is None:
+                point = QCursor.pos()
+                screen = QGuiApplication.screenAt(point) or self.app.primaryScreen()
+        if screen:
+            self.panel.move(panel_position(screen, point, self.panel.size()))
 
     def show_panel(self):
         self.check_theme()

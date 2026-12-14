@@ -2,6 +2,7 @@
 
 import hashlib
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
@@ -16,11 +17,17 @@ from .profiles import (
     RAZER_DIRECT,
     RAZER_KEY,
     RAZER_MOUSE,
+    RS7_PIKACHU,
     WIRED_COMPX,
     WIRED_KEYBOARDS,
+    is_a7x_ultra,
+    is_rs7_wired,
     profiles,
 )
-from .protocols import IO_ERRORS, READERS, logi, opened, razer_reading, result, rog_omni
+from .protocols import (
+    IO_ERRORS, READERS, a7x_session, a7x_settings, logi, opened, razer_reading, result, rog_omni,
+    rs7_polling_hz,
+)
 from .state import Observation, is_evo80
 
 
@@ -111,6 +118,10 @@ def connection_type(entries, kind, cable):
         return ""
     if cable:
         return "wired"
+    # The A7X 3837:1009 receiver presents a USB mouse to the host without
+    # mentioning the wireless link in its product string.
+    if kind == MOUSE and any(is_a7x_ultra(e) for e in entries):
+        return "receiver"
     names = " ".join(e.get("product_string") or "" for e in entries).lower()
     ids = {(e["vendor_id"], e["product_id"]) for e in entries}
     for vid, pid in ids:
@@ -189,6 +200,26 @@ def with_connection(reading, connection):
     return replace(reading, connection=connection)
 
 
+def rs7_reading(entries, tag):
+    keyboard = Observation(KEY, "ok", model=RS7_PIKACHU, identity=tag,
+                           connection="wired", usb_powered=True)
+    controls = [
+        e for e in entries if is_rs7_wired(e)
+        and (e.get("interface_number"), e.get("usage_page"), e.get("usage")) == (1, 0xFF60, 0x61)
+    ]
+    # Never open a key or pointer collection. A busy control endpoint does
+    # not mean the USB keyboard itself disconnected.
+    if len(controls) == 1:
+        try:
+            with opened(controls[0]) as h:
+                hz = rs7_polling_hz(h)
+            if hz is not None:
+                return replace(keyboard, polling_hz=hz, polling_source="device")
+        except IO_ERRORS:
+            pass
+    return keyboard
+
+
 def probe_physical(job):
     group, entries, info = job
     tag = hashlib.sha256(group.encode()).hexdigest()[:16]
@@ -196,6 +227,14 @@ def probe_physical(job):
     # at any proprietary USB profile, even if Windows lacks a percentage.
     if info.get("bluetooth") or any(windows_devices.bluetooth_hid(e) for e in entries):
         return probe_bluetooth(entries, info, tag)
+    if any(is_rs7_wired(e) for e in entries):
+        # Confirm the keyboard is present before using its settings interface.
+        if any(
+            is_rs7_wired(e) and (e.get("usage_page"), e.get("usage")) == (1, 6)
+            for e in entries
+        ):
+            return [rs7_reading(entries, tag)]
+        return []
     jobs = [(e, *m) for e in entries for m in profiles(e)]
     if info.get("non_input") and not info.get("categories") and not jobs:
         return []
@@ -277,6 +316,35 @@ def probe_sources(entries, info, jobs, tag, kind, title, connection):
         percent, source = published_level(info, entries)
         if percent is not None:
             battery = replace(result(kind, title, tag, percent), detail=source)
+    if kind == MOUSE and len(jobs) == 1 and jobs[0][3] == "mchose_a7x":
+        entry = jobs[0][0]
+        # Include contention, both GETs and the wake-up retry in a single
+        # budget. The parent worker has 5 s including interpreter startup.
+        deadline = time.monotonic() + 3.85
+        read_charge = READERS["mchose_a7x"]
+        try:
+            with a7x_session(tag), opened(entry) as h:
+                if battery is None:
+                    try:
+                        level = read_charge(h, deadline=deadline)
+                        battery = result(MOUSE, title, tag, level)
+                    except IO_ERRORS:
+                        battery = result(MOUSE, title, tag, None, "error")
+                # Charge and profile are separate GETs. The receiver may
+                # become responsive between them as the mouse wakes up.
+                if entry.get("bus_type") == 1:
+                    settings = a7x_settings(h, deadline=deadline)
+                    battery = replace(battery, **settings)
+                    # A valid profile after a missed charge is evidence of a
+                    # responsive receiver. Retry only the missing charge.
+                    if settings and battery.percent is None:
+                        level = read_charge(h, deadline=deadline, after_profile=True)
+                        if level is not None:
+                            battery = replace(result(MOUSE, title, tag, level), **settings)
+        except IO_ERRORS:
+            if battery is None:
+                battery = result(MOUSE, title, tag, None, "error")
+        return [battery]
     if kind and any(j[3] == "razer" for j in jobs):
         for e, role_name, _, protocol, _ in jobs:
             if protocol != "razer" or role_name != kind:
@@ -329,7 +397,12 @@ def probe_profiles(jobs, tag):
 
 
 def group_key(e, index):
-    key = windows_devices.instance_key(e.get("path", b""))
+    path = e.get("path", b"")
+    # Windows appends a KBD reference string to keyboard collections.
+    # Keep them grouped with the rest of the same composite USB device.
+    if path and path[-4:].upper() == b"\\KBD" and (is_a7x_ultra(e) or is_rs7_wired(e)):
+        path = path[:-4]
+    key = windows_devices.instance_key(path)
     if key in index:
         return index[key]
     # Fallback for devices whose PnP container is unavailable.

@@ -115,16 +115,20 @@ def draw_bluetooth(p, color):
     p.drawPath(path)
 
 
-def draw_gauge(p, center, kind, level, stale, c, connection=""):
+def draw_gauge(p, center, kind, level, stale, c, connection="", usb_powered=False):
     p.save()
     p.translate(center)
     area = QRectF(-26, -26, 52, 52)
-    p.setBrush(Qt.NoBrush)
-    track = stroke(c["track"], 4.5)
-    if level is None:
-        track.setWidthF(3)
-        track.setDashPattern([0.7, 1.4])
-    p.setPen(track)
+    if usb_powered:
+        p.setBrush(QColor(c["surface"]))
+        p.setPen(Qt.NoPen)
+    else:
+        p.setBrush(Qt.NoBrush)
+        track = stroke(c["track"], 4.5)
+        if level is None:
+            track.setWidthF(3)
+            track.setDashPattern([0.7, 1.4])
+        p.setPen(track)
     p.drawEllipse(area)
     if level:
         gradient = QLinearGradient(0, -26, 0, 26)

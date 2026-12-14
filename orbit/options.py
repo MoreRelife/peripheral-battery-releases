@@ -36,6 +36,7 @@ class SettingsDialog(QWidget):
         layout.setSpacing(11)
         self.kinds = []
         self.connections = []
+        self.usb_powered = []
         title = QLabel("设置")
         title.setContentsMargins(8, 0, 0, 0)
         self.title = title
@@ -142,13 +143,19 @@ class SettingsDialog(QWidget):
     def set_devices(self, devices, refresh=False):
         kinds = [s.kind for s in devices]
         connections = [s.connection for s in devices]
-        if not refresh and (kinds, connections) == (self.kinds, self.connections):
+        powered = [s.usb_powered for s in devices]
+        if not refresh and (kinds, connections, powered) == (
+            self.kinds, self.connections, self.usb_powered
+        ):
             return
         self.kinds = kinds
         self.connections = connections
-        self.tray_sample.setToolTip(
-            "鼠标 68% · 键盘 100%" if len(kinds) == 2 else "示例电量 68% 和 100%"
-        )
+        self.usb_powered = powered
+        if any(powered):
+            text = "鼠标 68% · 有线键盘" if len(kinds) == 2 else "有线键盘 · USB 供电"
+        else:
+            text = "鼠标 68% · 键盘 100%" if len(kinds) == 2 else "示例电量 68% 和 100%"
+        self.tray_sample.setToolTip(text)
         self.update_tray_sample()
 
     def preview(self):
@@ -171,17 +178,23 @@ class SettingsDialog(QWidget):
 
     def paint_sample(self, label, style, face, dark, background):
         label.setStyleSheet(f"background:{background};border-radius:6px")
-        ratio = max(2, self.devicePixelRatioF())
+        # Preview the same 16 logical pixels Windows reserves per tray icon.
+        ratio = self.devicePixelRatioF()
+        side = round(16 * ratio)
         sample = QPixmap(round(60 * ratio), round(28 * ratio))
-        sample.setDevicePixelRatio(ratio)
         sample.fill(Qt.transparent)
         painter = QPainter(sample)
         devices = self.kinds or ["mouse"]
         connections = self.connections or [""]
-        for x, number, i in ((5, 68, 0), (35, 100, -1)):
+        slots = ((30, None, 0),) if self.usb_powered == [True] else ((15, 68, 0), (45, 100, -1))
+        for center, number, i in slots:
+            if self.usb_powered and self.usb_powered[i]:
+                number = None
             tile = battery_icon(style, number, False, dark, face, devices[i], connections[i])
-            painter.drawPixmap(x, 4, tile.pixmap(QSize(20, 20), ratio))
+            painter.drawPixmap(round(center * ratio - side / 2), (sample.height() - side) // 2,
+                               tile.pixmap(QSize(side, side), 1.0))
         painter.end()
+        sample.setDevicePixelRatio(ratio)
         label.setPixmap(sample)
 
     def save(self):

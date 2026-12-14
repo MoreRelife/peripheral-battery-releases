@@ -111,6 +111,27 @@ RAZER_FAST_POLL = RAZER_WIRED_KEYS | {
 }
 
 
+A7X_ULTRA = "MCHOSE A7X Ultra"
+RS7_PIKACHU = "RS7 Air PIKACHU Edition"
+
+
+def is_rs7_wired(e):
+    # This exact USB variant presents keyboard, mouse and vendor collections.
+    return (
+        (e["vendor_id"], e["product_id"]) == (0x373B, 0x1318)
+        and e.get("bus_type") == 1
+        and (e.get("product_string") or "").strip().casefold() == RS7_PIKACHU.casefold()
+    )
+
+
+def is_a7x_ultra(e):
+    return (
+        (e["vendor_id"], e["product_id"]) == (0x3837, 0x1009)
+        and e.get("bus_type") in (None, 0, 1)
+        and (e.get("product_string") or "").strip().upper() == A7X_ULTRA.upper()
+    )
+
+
 def profiles(e):
     v, p = e["vendor_id"], e["product_id"]
     page, usage = e.get("usage_page", 0), e.get("usage", 0)
@@ -128,6 +149,9 @@ def profiles(e):
         yield KEY, "ATK Z87", "evision", (True,)
     elif (v, p) in ((0x41E4, 0x2001), (0x41E4, 0x2004)) and (page, usage, iface) == (0xFF02, 2, 1):
         yield KEY, "MCHOSE K87" if p == 0x2001 else "MCHOSE G98 Pro", "mckey", ()
+    elif (page, usage, iface) == (0xFF01, 1, 2) and is_a7x_ultra(e):
+        # A7X has a second vendor collection (FF0B:0104) on this interface.
+        yield MOUSE, A7X_ULTRA, "mchose_a7x", ()
     elif v == 0x3837 and p in (0x4245, 0x418C) and (page, usage) == (0xFF01, 0x10):
         yield MOUSE, "MCHOSE G3 V2", "g3", ()
     elif (

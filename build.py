@@ -101,7 +101,7 @@ def trim_runtime(internal):
 def windows_version(name, version):
     from PyInstaller.utils.win32 import versioninfo as vi
 
-    numeric = (*map(int, version.split(".")), 0)
+    numeric = (*map(int, version.partition("+")[0].split(".")), 0)
     fields = {
         "FileDescription": "外设电量",
         "FileVersion": version,

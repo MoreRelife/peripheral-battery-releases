@@ -178,6 +178,159 @@ class PreviewTests(unittest.TestCase):
         self.addCleanup(self.c.shutdown)
         self.c.received(Observation("mouse", "ok", 41, identity="m"))
 
+    def test_tray_monitor_wins_over_cursor_and_panel_keeps_its_bottom_edge(self):
+        from PySide6.QtCore import QPoint, QRect
+
+        c = self.c
+        screen = APP.primaryScreen()
+        area = screen.availableGeometry()
+        icon = QRect(area.center().x(), area.bottom() + 1, 16, 16)
+        with (
+            patch.object(c.tray, "geometry", return_value=icon),
+            patch("orbit.application.QCursor.pos", return_value=QPoint(-100, 30)),
+            patch("orbit.application.QGuiApplication.screenAt", return_value=screen) as at,
+        ):
+            c.show_panel()
+            at.assert_called_once_with(icon.center())
+            expected = c.panel.geometry().bottomLeft()
+            self.assertEqual(expected.y(), area.bottom() - 8)
+            c.received(Observation("keyboard", "unsupported", model="EVO80"))
+            self.assertEqual(c.panel.geometry().bottomLeft(), expected)
+            c.show_settings()
+            self.assertEqual(c.panel.geometry().bottomLeft(), expected)
+            c.dismiss()
+            self.assertEqual(c.panel.geometry().bottomLeft(), expected)
+            at.assert_called_once()
+
+    def test_a7x_retries_on_movement_after_receiver_timeout_and_stops_on_reply(self):
+        from PySide6.QtCore import QPoint
+
+        c = self.c
+        c.auto_poll = True
+        c.received(Observation("mouse", "timeout", model="Other mouse", connection="usb"))
+        self.assertFalse(c.wake_timer.isActive())
+        device = dict(model="MCHOSE A7X Ultra", connection="receiver")
+        c.received(Observation("mouse", "timeout", **device))
+        self.assertTrue(c.wake_timer.isActive())
+        with patch.object(c.worker, "refresh") as refresh:
+            c.cursor_position = QPoint(-10, -10)
+            with patch("orbit.application.QCursor.pos", return_value=QPoint(10, 10)):
+                c.check_mouse_activity()
+            refresh.assert_called_once()
+        c.received(Observation("mouse", "ok", 90, "11:10:12", dpi=1850,
+                               polling_hz=1000, polling_source="device", **device))
+        self.assertFalse(c.wake_timer.isActive())
+        self.assertIn("90%", c.tray.toolTip())
+        c.received(Observation("mouse", "timeout", **device))
+        self.assertIn("上次电量", c.tray.toolTip())
+        self.assertIn("上次参数", c.tray.toolTip())
+        self.assertEqual(c.states["mouse"].percent, 90)
+        c.received(Observation("mouse", "absent"))
+        self.assertFalse(c.wake_timer.isActive())
+
+    def test_partial_mouse_scan_retries_once_while_stationary_then_recovers(self):
+        c = self.c
+        c.auto_poll = True
+        device = dict(model="MCHOSE A7X Ultra", connection="receiver", identity="receiver-1")
+        partial = Observation("mouse", "ok", 89, "17:01:00", **device)
+        good = Observation("mouse", "ok", 89, "17:01:05", dpi=1850, polling_hz=1000,
+                           polling_source="device", **device)
+        with (
+            patch("orbit.application.QCursor.pos", return_value=c.cursor_position),
+            patch("orbit.application.time.monotonic") as clock,
+            patch.object(c.worker, "refresh") as refresh,
+        ):
+            clock.return_value = 10
+            c.received(partial)
+            self.assertTrue(c.wake_timer.isActive())
+            self.assertIn("参数暂未读取", c.tray.toolTip())
+            c.check_mouse_activity()
+            refresh.assert_not_called()
+            clock.return_value = 12
+            c.worker.busy = True
+            c.check_mouse_activity()
+            refresh.assert_not_called()
+            c.worker.busy = False
+            c.check_mouse_activity()
+            refresh.assert_called_once()
+            c.received(partial)
+            clock.return_value = 24
+            c.check_mouse_activity()
+            refresh.assert_called_once()
+            c.received(good)
+            self.assertFalse(c.wake_timer.isActive())
+            self.assertIn("1850 DPI", c.tray.toolTip())
+            c.received(partial)
+            self.assertIn("上次参数", c.panel.accessibleDescription())
+            c.received(Observation("mouse", "absent"))
+            self.assertFalse(c.wake_timer.isActive())
+            self.assertIsNone(c.partial_retry_at)
+
+    def test_battery_only_timeout_retries_without_motion_and_does_not_refresh_stale_age(self):
+        c = self.c
+        c.auto_poll = True
+        device = dict(model="MCHOSE A7X Ultra", connection="receiver", identity="rx",
+                      dpi=1850, polling_hz=1000, polling_source="device")
+        missing = Observation("mouse", "timeout", **device)
+        with (
+            patch("orbit.application.QCursor.pos", return_value=c.cursor_position),
+            patch("orbit.application.time.monotonic") as clock,
+            patch.object(c.worker, "refresh") as refresh,
+        ):
+            clock.return_value = 100
+            c.received(Observation("mouse", "ok", 90, "12:00:00", **device))
+            clock.return_value = 160
+            c.received(missing)
+            self.assertFalse(c.states["mouse"].needs_settings)
+            self.assertIn("上次电量", c.tray.toolTip())
+            self.assertIn("1850 DPI", c.tray.toolTip())
+            self.assertEqual(c.states["mouse"].last_success, 100)
+            clock.return_value = 162
+            c.check_mouse_activity()
+            refresh.assert_called_once()
+            c.received(missing)
+            clock.return_value = 170
+            c.check_mouse_activity()
+            refresh.assert_called_once()
+            c.received(Observation("mouse", "ok", 89, "12:01:10", **device))
+            self.assertIn("89%", c.tray.toolTip())
+            self.assertNotIn("上次电量", c.tray.toolTip())
+            self.assertFalse(c.wake_timer.isActive())
+            self.assertIsNone(c.partial_retry_at)
+
+    def test_wired_rs7_panel_tray_settings_and_reconnect(self):
+        c = self.c
+        mouse = Observation("mouse", "ok", 90, model="MCHOSE A7X Ultra", connection="receiver",
+                            dpi=1850, polling_hz=1000, polling_source="device")
+        keyboard = Observation("keyboard", "ok", model="RS7 Air PIKACHU Edition",
+                               connection="wired", usb_powered=True, polling_hz=2000, polling_source="device")
+        c.received([mouse, keyboard])
+        self.assertIn("1850 DPI  ·  回报率 1K", c.tray.toolTip())
+        self.assertIn("2.4G 无线接收器", c.tray.toolTip())
+        self.assertIn("2.4G 无线接收器", c.panel.accessibleDescription())
+        self.assertEqual(c.panel.devices[0].transport_tag, "2.4G")
+        self.assertIn("回报率 2K", c.second_tray.toolTip())
+        self.assertIn("回报率 2K", c.panel.accessibleDescription())
+        self.assertIn("90%", c.tray.toolTip())
+        self.assertIn("USB 供电", c.second_tray.toolTip())
+        self.assertNotIn("未上报", c.panel.accessibleDescription())
+        c.show_settings()
+        self.assertNotIn("100%", c.dialog.tray_sample.toolTip())
+        c.received([mouse, Observation("keyboard", "absent")])
+        self.assertIsNone(c.second_tray)
+        self.assertIn("90%", c.tray.toolTip())
+        c.received([Observation("mouse", "absent"), keyboard])
+        self.assertIsNone(c.second_tray)
+        self.assertIn("RS7 Air PIKACHU Edition", c.tray.toolTip())
+        self.assertNotIn("%", c.dialog.tray_sample.toolTip())
+        c.received([mouse, keyboard])
+        self.assertIn("90%", c.tray.toolTip())
+        self.assertIn("有线连接", c.second_tray.toolTip())
+        c.received(Observation("mouse", "timeout", detail="scan-failed"))
+        self.assertNotIn("已连接", c.second_tray.toolTip())
+        self.assertNotIn("回报率", c.second_tray.toolTip())
+        c.dismiss()
+
     def test_continuous_motion_does_not_repeat_failed_scans_forever(self):
         from PySide6.QtCore import QPoint
 

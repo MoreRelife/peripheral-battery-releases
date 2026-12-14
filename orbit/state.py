@@ -4,6 +4,8 @@ import re
 import time
 from dataclasses import dataclass
 
+from .profiles import A7X_ULTRA
+
 # Never keep a sleeping device's last good reading indefinitely.
 MAX_STALE_SECONDS = 15 * 60
 
@@ -31,6 +33,7 @@ class Observation:
     dpi_y: int | None = None
     polling_hz: int | None = None
     polling_source: str = ""
+    usb_powered: bool = False  # Explicitly battery-free, not inferred from a USB connection.
 
     def __post_init__(self):
         if self.device not in ("mouse", "keyboard") or self.status not in (
@@ -43,6 +46,12 @@ class Observation:
             raise ValueError("Invalid device or status")
         if self.connection not in ("", "wired", "usb", "receiver", "bluetooth"):
             raise ValueError("Invalid connection type")
+        if type(self.usb_powered) is not bool or (
+            self.usb_powered and (
+                self.connection != "wired" or self.percent is not None or self.charging is not None
+            )
+        ):
+            raise ValueError("Invalid USB power state")
         if self.charging is not None and (
             type(self.charging) is not bool or self.status != "ok" or self.percent is None
         ):
@@ -77,8 +86,11 @@ class DeviceState:
         self.current: Observation | None = None
         self.data: Observation | None = None
         self.last_success = 0.0
+        self._settings: Observation | None = None
+        self._settings_time = 0.0
 
     def accept(self, reading: Observation):
+        now = time.monotonic()
         if self.current and (
             reading.device,
             reading.identity,
@@ -91,14 +103,36 @@ class DeviceState:
             self.current.connection,
         ):
             self.data = None
+            self._settings = None
         self.current = reading
+        # A charge-only success must never refresh the age of old DPI/rate.
+        if reading.status == "absent" or now - self._settings_time >= MAX_STALE_SECONDS:
+            self._settings = None
+        if (self.is_a7x_receiver and reading.dpi is not None
+                and reading.polling_hz is not None and reading.polling_source == "device"):
+            self._settings = reading
+            self._settings_time = now
         if reading.status == "ok":
             self.data = reading
-            self.last_success = time.monotonic()
+            self.last_success = now
         elif (
-            reading.status == "absent" or time.monotonic() - self.last_success >= MAX_STALE_SECONDS
+            reading.status == "absent" or now - self.last_success >= MAX_STALE_SECONDS
         ):
             self.data = None
+
+    @property
+    def is_a7x_receiver(self):
+        return bool(self.current and self.current.status != "absent" and self.kind == "mouse"
+                    and self.model == A7X_ULTRA and self.connection == "receiver")
+
+    @property
+    def needs_settings(self):
+        return self.is_a7x_receiver and self._settings is not self.current
+
+    @property
+    def cached_settings(self):
+        return (self.needs_settings and self._settings is not None
+                and time.monotonic() - self._settings_time < MAX_STALE_SECONDS)
 
     @property
     def kind(self):
@@ -115,7 +149,13 @@ class DeviceState:
         return self.current.connection if self.current else ""
 
     @property
+    def usb_powered(self):
+        return bool(self.current and self.current.usb_powered)
+
+    @property
     def connection_label(self):
+        if self.connection == "receiver" and self.model == A7X_ULTRA:
+            return "2.4G 无线接收器"
         return {
             "wired": "有线连接",
             "usb": "USB 连接",
@@ -126,13 +166,21 @@ class DeviceState:
     @property
     def transport_tag(self):
         if self.connection == "receiver":
-            if is_evo80(self.model) or self.model == "ATK A9 Air":
+            if is_evo80(self.model) or self.model in ("ATK A9 Air", A7X_ULTRA):
                 return "2.4G"
             return "接收器"
         return {"wired": "有线", "usb": "USB", "bluetooth": "蓝牙"}.get(self.connection, "")
 
     @property
     def panel_status(self):
+        if self.usb_powered:
+            return f"{self.status}  ·  USB 供电"
+        if self.cached_settings:
+            return "电量和参数均为上次读数" if self.stale and self.data else f"{self.status}  ·  参数为上次读数"
+        if self.needs_settings and not self.stale:
+            return f"{self.status}  ·  参数暂未读取"
+        if self.is_a7x_receiver and self.stale and self.data:
+            return "上次电量  " + self.data.received_at
         if self.stale and self.data:
             return self.caption
         if self.current and self.current.status == "unsupported":
@@ -153,6 +201,8 @@ class DeviceState:
 
     @property
     def value(self):
+        if self.usb_powered:
+            return self.status
         return "—" if self.percent is None else f"{self.percent}%"
 
     @property
@@ -166,6 +216,8 @@ class DeviceState:
                 "error": "读取失败",
                 "timeout": "暂未回复",
             }[self.current.status]
+        if self.usb_powered:
+            return "已连接"
         if self.percent is None:
             return "电量未知"
         if self.current.charging:
@@ -174,12 +226,16 @@ class DeviceState:
 
     @property
     def timestamp(self):
+        if self.usb_powered:
+            return ""
         if not self.data or not self.data.received_at:
             return "尚无读数" if self.percent is None else ""
         return ("上次读数  " if self.stale else "更新于  ") + self.data.received_at
 
     @property
     def caption(self):
+        if self.usb_powered:
+            return f"{self.connection_label} · USB 供电" if not self.stale else self.status
         if self.stale and self.percent is not None:
             return self.timestamp or "上次读数"
         if self.current and self.current.connection in ("wired", "usb", "bluetooth"):
@@ -204,16 +260,24 @@ class DeviceState:
 
     def tooltip(self):
         kind = "键盘" if self.kind == "keyboard" else "鼠标"
+        if self.usb_powered:
+            label = f"{self.model}\n{kind} · {self.connection_label} · USB 供电 · {self.status}"
+            return label + ("\n" + self.performance if self.performance else "")
         parts = [f"{self.model}  {self.value}", f"{kind} · {self.status}"]
         if self.connection_label:
             parts[1] = f"{kind} · {self.connection_label} · {self.status}"
         performance = self.performance
         if performance:
-            parts.append(performance)
+            parts.append(("上次参数  " if self.cached_settings else "") + performance)
+        elif self.needs_settings and not self.stale:
+            parts.append("参数暂未读取")
         if self.kind == "keyboard" and is_evo80(self.model) and self.percent is None:
             parts.append("按住 Fn + D 查看 Esc 灯")
         if self.percent is not None and self.timestamp:
-            parts.append(self.timestamp)
+            if self.is_a7x_receiver and self.stale:
+                parts.append("上次电量  " + self.data.received_at)
+            else:
+                parts.append(("电量" if self.is_a7x_receiver else "") + self.timestamp)
         if self.data and self.data.detail in ("Windows", "HID Battery Strength", "HID Relative State of Charge"):
             parts.append("来源 · " + self.data.detail)
         return "\n".join(parts)
@@ -222,7 +286,13 @@ class DeviceState:
     def performance(self):
         # Reuse only the last successful reading of the same device/transport.
         item = self.current
-        if item and item.status in ("timeout", "error") and self.data:
+        if self.usb_powered and self.stale:
+            return ""
+        if self.is_a7x_receiver:
+            if self.needs_settings and not self.cached_settings:
+                return ""
+            item = self._settings
+        elif item and item.status in ("timeout", "error") and self.data:
             item = self.data
         if not item or item.status == "absent":
             return ""

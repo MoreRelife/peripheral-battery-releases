@@ -9,6 +9,7 @@ from PySide6.QtWidgets import QToolButton, QWidget
 from .artwork import DARK, LIGHT, draw_gauge, stroke
 from .fonts import centered_text, paint_text, panel_font
 from .paths import ROOT
+from .profiles import A7X_ULTRA
 from .settings import DEFAULT_FONT
 
 
@@ -166,7 +167,8 @@ class Panel(QWidget):
 
     def draw_row(self, p, state, cy):
         c = self.colors
-        draw_gauge(p, QPointF(59, cy), state.kind, state.percent, state.stale, c, state.connection)
+        draw_gauge(p, QPointF(59, cy), state.kind, state.percent, state.stale, c,
+                   state.connection, state.usb_powered)
         right = self.WIDTH - 32
         left = 104
         level = state.percent
@@ -176,7 +178,10 @@ class Panel(QWidget):
             else ("critical" if level <= 10 else "low" if level <= 20 else "ink")
         )
         p.setPen(QColor(c[color]))
-        if level is None:
+        if state.usb_powered:
+            # Use the whole row for the model and plug badge, no battery placeholder.
+            value_left = right + 10
+        elif level is None:
             p.setPen(stroke(c["muted"], 2.6))
             p.drawLine(QPointF(right - 21, cy), QPointF(right - 2, cy))
             value_left = right - 22
@@ -198,7 +203,16 @@ class Panel(QWidget):
         tag_font = self.typeface(12, 580)
         tag_width = math.ceil(QFontMetricsF(tag_font).horizontalAdvance(tag)) + 13 if tag else 0
         metrics = QFontMetricsF(p.font())
-        title = metrics.elidedText(state.model, Qt.ElideRight, available - tag_width - (8 if tag else 0))
+        # Keep the Ultra suffix visible next to the USB badge and percentage.
+        display_name = "迈从 A7X Ultra" if state.model == A7X_ULTRA else state.model
+        name_width = available - tag_width - (8 if tag else 0)
+        if state.usb_powered:
+            for size in (16, 15, 14):
+                if metrics.horizontalAdvance(display_name) <= name_width:
+                    break
+                p.setFont(self.typeface(size, 620))
+                metrics = QFontMetricsF(p.font())
+        title = metrics.elidedText(display_name, Qt.ElideRight, name_width)
         paint_text(p, QPointF(left, name_y), title)
         if tag:
             tag_x = left + math.ceil(metrics.horizontalAdvance(title)) + 8
@@ -211,7 +225,8 @@ class Panel(QWidget):
             centered_text(p, capsule, tag)
         if performance:
             p.setFont(self.typeface(14, 520))
-            p.setPen(QColor(c["muted" if state.stale and state.data else "ink"]))
+            dim = state.cached_settings if state.is_a7x_receiver else state.stale and state.data
+            p.setPen(QColor(c["muted" if dim else "ink"]))
             if QFontMetricsF(p.font()).horizontalAdvance(performance) > available:
                 p.setFont(self.typeface(13, 500))
             metrics = QFontMetricsF(p.font())

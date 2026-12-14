@@ -11,6 +11,8 @@ from .settings import DEFAULT_FONT, TRAY_FONTS
 
 SIZES = (16, 20, 24, 28, 32, 36, 40, 48, 56, 64)
 COMPACT_KEYS = ((0, 2), (3, 2), (6, 2))
+METER_INK = ("#16824C", "#5DDD91")
+METER_TRACK = ("#BFC4CB", "#646870")
 INK = {
     "mouse": ("#17191D", "#F7F8FB"),
     "low": ("#885400", "#FFCA70"),
@@ -84,7 +86,7 @@ def number_bounds(label, size, style, face=DEFAULT_FONT):
     path = number_path(label, size <= 20, face)
     box = path.boundingRect()
     unit = size / 16
-    cap = {"ring": 7.15, "badge": 8, "meter": 9, "digits": 10}[style]
+    cap = {"ring": 7.15, "badge": 8, "meter": 7.5, "digits": 10}[style]
     limit = {"ring": 10.85, "badge": 13.25, "meter": 15, "digits": 15}[style]
     if label == "100":
         # Narrower cap height allows the zeros to sit closer to the edges.
@@ -94,7 +96,7 @@ def number_bounds(label, size, style, face=DEFAULT_FONT):
         # Preserve a clear gap to the track, including at the diagonal corners.
         scale = min(scale, 6.2 * unit / ink_radius(label, size <= 20, face))
     width, height = box.width() * scale, box.height() * scale
-    center = 6.5 * unit if style == "meter" else size / 2
+    center = 5.75 * unit if style == "meter" else size / 2
     top = center - height / 2
     return QRectF(
         (size - width) / 2, top if style in ("ring", "badge") else round(top), width, height
@@ -124,14 +126,21 @@ def paint_numerals(painter, label, size, style, color, face, bluetooth=False):
     painter.restore()
 
 
+def meter_rect(size):
+    """Snap edges to physical pixels, including the 20 px icon at 125%."""
+    inset = round(size / 16)
+    height = round(3 * size / 16)
+    return QRectF(inset, size - inset - height, size - 2 * inset, height)
+
+
 def paint_level(painter, size, state, percent, dark, ring):
     unit = size / 16
-    thickness = unit * 1.25 if ring else max(1.5, round(unit * 1.7))
-    track = QColor("#646870" if dark else "#BFC4CB")
-    accent = QColor("#5DDD91" if dark else "#16824C")
+    track = QColor(METER_TRACK[dark])
+    accent = QColor(METER_INK[dark])
     if state in ("critical", "low"):
         accent = QColor(INK[state][int(dark)])
     if ring:
+        thickness = unit * 1.25
         inset = thickness / 2
         bounds = QRectF(inset, inset, size - thickness, size - thickness)
         painter.setBrush(Qt.NoBrush)
@@ -146,18 +155,26 @@ def paint_level(painter, size, state, percent, dark, ring):
             painter.drawArc(bounds, 90 * 16, -round(percent * 57.6))
         return
 
-    y = size - round(unit) - thickness / 2
-    margin = round(2 * unit) + thickness / 2
-    painter.setPen(QPen(track, thickness, Qt.SolidLine, Qt.RoundCap))
+    rect = meter_rect(size)
+    radius = rect.height() / 2
     if state == "stale":
+        painter.setPen(QPen(track, rect.height(), Qt.SolidLine, Qt.RoundCap))
         for center in (0.25, 0.5, 0.75):
-            painter.drawPoint(QPointF(size * center, y))
+            painter.drawPoint(QPointF(size * center, rect.center().y()))
         return
-    painter.drawLine(QPointF(margin, y), QPointF(size - margin, y))
+    # Clip a single pill to the actual capacity. A round pen would add two
+    # caps to the fill, making an almost empty battery look much fuller.
+    bar = QPainterPath()
+    bar.addRoundedRect(rect, radius, radius)
+    if percent != 100:
+        painter.fillPath(bar, track)
     if percent:
-        painter.setPen(QPen(accent, thickness, Qt.SolidLine, Qt.RoundCap))
-        length = (size - 2 * margin) * percent / 100
-        painter.drawLine(QPointF(margin, y), QPointF(margin + length, y))
+        painter.save()
+        if percent < 100:
+            width = min(rect.width() - 1, max(1, round(rect.width() * percent / 100)))
+            painter.setClipRect(QRectF(rect.left(), rect.top(), width, rect.height()))
+        painter.fillPath(bar, accent)
+        painter.restore()
 
 
 def paint_badge(painter, size, color):
@@ -249,13 +266,17 @@ def key_outline(p, size, state, level, dark):
 def paint_bars(p, size, state, percent, dark, keyboard, compact, solid=None):
     """Leave the right half for the connection symbol. Keep three separate keys at 16 px."""
     unit = size / 16
-    thickness = max(1.5, round(1.7 * unit))
-    y = size - round(unit) - thickness
+    if solid is None:
+        rect = meter_rect(size)
+        thickness, y = rect.height(), rect.top()
+    else:
+        thickness = max(1.5, round(1.7 * unit))
+        y = size - round(unit) - thickness
     p.save()
     p.setPen(Qt.NoPen)
-    track = QColor("#646870" if dark else "#BFC4CB")
+    track = QColor(METER_TRACK[dark])
     accent = QColor(
-        INK[state][int(dark)] if state in ("critical", "low") else "#5DDD91" if dark else "#16824C"
+        INK[state][int(dark)] if state in ("critical", "low") else METER_INK[dark]
     )
     bars = QPainterPath()
     segments = ((1, 3), (5, 6), (12, 3))
