@@ -489,6 +489,96 @@ class PreviewTests(unittest.TestCase):
             self.assertEqual("Fn + D" in s.tooltip(), hint)
 
 
+class WiredWakeTests(unittest.TestCase):
+    def setUp(self):
+        from orbit.application import Controller
+        from orbit.profiles import RS7_PIKACHU
+        from orbit.validation import FixtureWorker, NoStartup
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.c = Controller(APP, Path(directory.name), False, False,
+                            worker_factory=FixtureWorker, startup_service=NoStartup)
+        self.addCleanup(self.c.shutdown)
+        self.c.auto_poll = True
+        self.mouse = Observation("mouse", "ok", 90)
+        self.keyboard = Observation("keyboard", "ok", model=RS7_PIKACHU, connection="wired",
+                                    identity="k", usb_powered=True, polling_hz=2000,
+                                    polling_source="device")
+        self.missing = Observation("keyboard", "absent")
+
+    def test_short_gap_keeps_the_same_tray_without_claiming_connected(self):
+        c = self.c
+        c.received([self.mouse, self.keyboard])
+        icon = c.second_tray
+        c.received([self.mouse, self.missing])
+        self.assertIs(c.second_tray, icon)
+        self.assertTrue(c.keyboard_retry.isActive())
+        self.assertIn("重新检测", icon.toolTip())
+        for stale in ("已连接", "2K", "USB 供电"):
+            self.assertNotIn(stale, icon.toolTip())
+        self.assertEqual(c.states["keyboard"].value, "确认中")
+        c.received([self.mouse, self.keyboard])
+        self.assertIs(c.second_tray, icon)
+        self.assertIn("回报率 2K", icon.toolTip())
+        self.assertFalse(c.keyboard_retry.isActive())
+        self.assertFalse(c.closing)
+
+    def test_recheck_runs_without_mouse_activity_and_confirms_real_removal(self):
+        c = self.c
+        c.received([self.mouse, self.keyboard])
+        c.received([self.mouse, self.missing])
+        self.assertEqual(c.keyboard_retry.interval(), 1200)
+        with patch.object(c.worker, "refresh") as refresh:
+            self.assertTrue(pump_until(lambda: refresh.called))
+            refresh.assert_called_once()
+        c.received([self.mouse, self.missing])
+        self.assertIsNone(c.second_tray)
+        self.assertFalse(c.keyboard_retry.isActive())
+        self.assertEqual(c.states["mouse"].percent, 90)
+        c.received([self.mouse, self.keyboard])
+        self.assertIsNotNone(c.second_tray)
+
+    def test_partial_first_scan_schedules_one_retry_without_phantom_device(self):
+        c = self.c
+        partial = Observation("keyboard", "absent", detail="rs7-partial")
+        c.received([self.mouse, partial])
+        self.assertIsNone(c.second_tray)
+        self.assertTrue(c.keyboard_retry.isActive())
+        c.keyboard_retry.stop()
+        c.received([self.mouse, partial])
+        self.assertFalse(c.keyboard_retry.isActive())
+        c.received([self.mouse, self.keyboard])
+        self.assertIn("2K", c.second_tray.toolTip())
+
+    def test_retries_are_bounded_and_canceled_on_device_switch(self):
+        from dataclasses import replace
+
+        c = self.c
+        c.received([self.mouse, self.keyboard])
+        for attempt in range(2):
+            for result in (replace(self.keyboard, polling_hz=None, polling_source=""),
+                           Observation("mouse", "error", detail="scan-failed")):
+                c.received(result)
+                self.assertEqual(c.keyboard_retry.isActive(), attempt == 0)
+                self.assertIsNotNone(c.second_tray)
+                c.keyboard_retry.stop()
+        c.received(self.missing)
+        self.assertTrue(c.keyboard_retry.isActive())
+        c.received(Observation("keyboard", "ok", 38, model="Other", connection="bluetooth"))
+        self.assertFalse(c.keyboard_retry.isActive())
+        self.assertIn("38%", c.second_tray.toolTip())
+        self.assertNotIn("RS7", c.second_tray.toolTip())
+
+    def test_exit_during_wake_cancels_recheck(self):
+        c = self.c
+        c.received(self.keyboard)
+        c.received(self.missing)
+        self.assertTrue(c.keyboard_retry.isActive())
+        c.shutdown()
+        self.assertFalse(c.keyboard_retry.isActive())
+
+
 class WorkerTests(unittest.TestCase):
     def test_timeout_and_overlap_use_only_one_device_worker(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -501,7 +591,9 @@ class WorkerTests(unittest.TestCase):
             ) as command:
                 manager.refresh()
                 manager.refresh()
-                self.assertTrue(pump_until(lambda: not manager.busy))
+                with self.assertLogs("orbit.worker", level="WARNING") as messages:
+                    self.assertTrue(pump_until(lambda: not manager.busy))
+                self.assertIn("scan=failed code=-2", messages.output[0])
                 self.assertEqual(command.call_count, 1)
                 self.assertEqual(command.call_args.args[:2], ("--probe-device", "all"))
             self.assertEqual([(r.device, r.status) for r in received], [("mouse", "timeout")])

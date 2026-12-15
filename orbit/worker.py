@@ -1,6 +1,7 @@
 """Bound the lifetime of a single out-of-process battery query."""
 
 import json
+import logging
 from pathlib import Path
 from uuid import uuid4
 
@@ -8,6 +9,8 @@ from PySide6.QtCore import QObject, QProcess, QTimer, Signal
 
 from .paths import command
 from .state import Observation
+
+log = logging.getLogger(__name__)
 
 
 class ProbeManager(QObject):
@@ -61,7 +64,9 @@ class ProbeManager(QObject):
             reading = [Observation(**item) for item in batch]
             if len(reading) != 2 or {r.device for r in reading} != {"mouse", "keyboard"}:
                 raise ValueError("Incomplete device list")
-        except (OSError, ValueError, TypeError, KeyError):
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            if not self.closing:
+                log.warning("scan=failed code=%d error=%s", code, type(error).__name__)
             reading = Observation(
                 "mouse", "timeout" if code == -2 else "error", detail="scan-failed"
             )

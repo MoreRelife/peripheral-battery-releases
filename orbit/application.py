@@ -1,6 +1,7 @@
 """Per-device readings and tray icons with a shared popover."""
 
 import logging
+import os
 import sys
 import time
 
@@ -13,6 +14,7 @@ from .fonts import available_tray_font
 from .icons import battery_icon, taskbar_is_dark
 from .options import SettingsDialog
 from .placement import panel_position
+from .profiles import RS7_PIKACHU
 from .settings import Preferences
 from .state import DeviceState, Observation
 from .ui import Panel
@@ -36,6 +38,7 @@ class DeviceChange(QAbstractNativeEventFilter):
                 self.timer.start(650)
             elif msg.message == 0x0218 and msg.wParam in (7, 18):
                 # Give Bluetooth services time to resume after system sleep.
+                log.info("power=resume")
                 self.timer.start(1500)
         return False, 0
 
@@ -87,12 +90,17 @@ class Controller(QObject):
         self.menu.addAction("设置", self.show_settings)
         self.menu.addAction("使用帮助与版本", self.show_help)
         self.menu.addSeparator()
-        self.menu.addAction("退出", app.quit)
+        self.menu.addAction("退出", self.quit_from_tray)
         self.tray.setContextMenu(self.menu)
         self.tray.activated.connect(self.activated)
         self.hotplug = QTimer(self)
         self.hotplug.setSingleShot(True)
         self.hotplug.timeout.connect(self.rescan)
+        self.keyboard_retry = QTimer(self)
+        self.keyboard_retry.setSingleShot(True)
+        self.keyboard_retry.setTimerType(Qt.PreciseTimer)
+        self.keyboard_retry.timeout.connect(self.rescan)
+        self.keyboard_checks = set()
         self.hotplug_filter = None
         self.timer = QTimer(self)
         self.timer.setInterval(self.prefs.data["interval"] * 1000)
@@ -143,6 +151,10 @@ class Controller(QObject):
         box.setStandardButtons(QMessageBox.Ok)
         box.button(QMessageBox.Ok).setText("关闭")
         box.exec()
+
+    def quit_from_tray(self):
+        log.info("exit_requested=tray")
+        self.app.quit()
 
     def rescan(self):
         if not self.closing:
@@ -243,6 +255,35 @@ class Controller(QObject):
             if self.show_trays and tray is self.second_tray and not tray.isVisible():
                 tray.show()
 
+    def check_keyboard(self, item):
+        """Allow a wired keyboard to finish enumerating before removing its icon."""
+        previous = self.states["keyboard"].current
+        was_wired = previous and previous.connection == "wired" and previous.usb_powered
+        reason = None
+        if item.status == "absent" and (was_wired or item.detail == "rs7-partial"):
+            reason = "presence"
+        elif (item.status == "ok" and item.model == RS7_PIKACHU
+              and item.usb_powered and item.polling_hz is None):
+            reason = "rate"
+        elif self.scan_failed and was_wired:
+            # A failed probe never confirms a disconnect.
+            reason = "probe"
+
+        # Bound retries even if the driver alternates between partial and
+        # failed replies. A complete reading resets the budget.
+        if reason is None:
+            self.keyboard_checks.clear()
+            self.keyboard_retry.stop()
+        elif reason not in self.keyboard_checks:
+            self.keyboard_checks.add(reason)
+            log.info("device=keyboard recheck=%s", reason)
+            self.keyboard_retry.start(1200)
+        if reason == "presence" and was_wired and self.keyboard_retry.isActive():
+            return Observation("keyboard", "timeout", model=previous.model,
+                               identity=previous.identity, connection="wired",
+                               usb_powered=True, detail="checking-connection")
+        return item
+
     def received(self, reading):
         if self.closing:
             return
@@ -271,6 +312,8 @@ class Controller(QObject):
         else:
             batch = [reading]
         for item in batch:
+            if item.device == "keyboard" and self.auto_poll:
+                item = self.check_keyboard(item)
             state = self.states[item.device]
             missing_before = state.needs_settings
             if not state.current or (state.current.status, state.current.identity) != (
@@ -414,6 +457,7 @@ class Controller(QObject):
         self.app.styleHints().colorSchemeChanged.disconnect(self.check_theme)
         self.wake_timer.stop()
         self.hotplug.stop()
+        self.keyboard_retry.stop()
         if self.hotplug_filter is not None:
             self.app.removeNativeEventFilter(self.hotplug_filter)
             self.hotplug_filter = None
@@ -440,9 +484,12 @@ def run(directory, background=False):
     if not instance.claim(show=not background):
         return 0
     try:
+        log.info("app=start version=%s pid=%d background=%s", VERSION, os.getpid(), background)
         controller = Controller(app, directory)
         if not background:
             QTimer.singleShot(0, controller.show_panel)
-        return app.exec()
+        code = app.exec()
+        log.info("app=exit pid=%d code=%d", os.getpid(), code)
+        return code
     finally:
         instance.close()

@@ -4,15 +4,16 @@
 
 ## 下载与版本选择
 
-**新版 `2.10.1+a7x.rs7.10` 仅提供源码，尚未发布对应的 Windows 免安装包。** GitHub 的「Code → Download ZIP」下载的是源码，解压后需要先构建才能运行 EXE。
+**新版 `2.10.1+a7x.rs7.11` 仅提供源码，尚未发布对应的 Windows 免安装包。** GitHub 的「Code → Download ZIP」下载的是源码，解压后需要先构建才能运行 EXE。
 
 | 你想使用的版本 | 获取方式 |
 | --- | --- |
-| 新版 `2.10.1+a7x.rs7.10`，包含 A7X Ultra、RS7 Air 适配和任务栏遮挡修复 | [下载 main 源码](https://github.com/MoreRelife/peripheral-battery-releases/archive/refs/heads/main.zip) · [按步骤构建 Windows x64 程序](BUILD.md) |
+| 新版 `2.10.1+a7x.rs7.11`，包含 A7X Ultra 和 RS7 Air 适配、键盘唤醒优化及任务栏遮挡修复 | [下载 main 源码](https://github.com/MoreRelife/peripheral-battery-releases/archive/refs/heads/main.zip) · [按步骤构建 Windows x64 程序](BUILD.md) |
 | 正式版 `v2.10.1`，解压即用，无需 Python，未包含上述更新 | [下载 Windows x64 免安装版](https://github.com/MoreRelife/peripheral-battery-releases/releases/download/v2.10.1/PeripheralBattery-windows-x64.zip) · [版本说明与 SHA-256](https://github.com/MoreRelife/peripheral-battery-releases/releases/tag/v2.10.1) |
 
 ## 新版源码的改动
 
+- **有线键盘唤醒**　暂时检测不到已连接的 RS7 时，托盘会保留键盘图标，面板显示“确认中”。约 1.2 秒后程序会自动复查。恢复连接后显示新读数，确认断开后才移除图标。
 - **迈从 MCHOSE A7X Ultra**　识别 2.4G 接收器，显示电量、当前 DPI 和回报率。电量与参数查询排队执行，读数缺失时自动补查。灰色数字表示上次确认的读数，最多保留 15 分钟。
 - **RS7 Air PIKACHU Edition**　有线连接时显示 USB 供电和当前回报率，托盘使用带蓝色插头的键盘图标。
 - **面板位置**　根据托盘图标所在屏幕的工作区和任务栏边界定位。识别第二台设备或打开设置时，面板在原屏幕向上展开，避免底部被任务栏遮挡。
@@ -62,6 +63,14 @@
 - **其他键鼠**　通用电量读取支持 Windows 上报的百分比和标准 HID 电量字段，不限定品牌。部分 ATK、VXE、罗技 HID++ 鼠标和雷蛇键鼠支持额外参数查询。新增型号经过模拟测试，仍待对应真机验证。读不到的参数会隐藏，已确认的电量仍可显示。
 - 蓝牙设备请先在 Windows 中配对并连接。有线设备请使用数据线并切换到有线模式。仅接充电线时仍可能走无线。
 - 有线、蓝牙切换和图标已经过模拟测试，仍待相应键鼠实测。其他型号支持程度各异，识别设备不保证能读取电量。
+
+### 托盘图标消失时怎么查
+
+使用 `rs7.11` 时，先在任务管理器中查看 `外设电量.exe` 是否还在运行，再打开 `%LOCALAPPDATA%\PeripheralBattery\application.log` 对照时间。
+
+- `device=keyboard recheck=presence` 表示正在复查键盘连接。随后出现 `device=keyboard status=ok` 表示键盘已重新识别。
+- `scan=failed` 表示一次设备查询失败。可以按 **Ctrl+R** 手动刷新。
+- `app=start` 和 `app=exit` 分别记录程序启动和正常退出。从托盘菜单退出时还会记录 `exit_requested=tray`。仅凭缺少退出记录，无法判断程序是否崩溃。
 
 [反馈兼容性问题](https://github.com/MoreRelife/peripheral-battery-releases/issues/new)时，请提供软件版本、设备型号、连接方式及看到的状态。请勿公开序列号、设备地址、个人路径或完整日志。
 

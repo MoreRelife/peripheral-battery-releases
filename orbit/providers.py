@@ -447,4 +447,8 @@ def scan_devices(entries=None, inventory=None):
     with ThreadPoolExecutor(max_workers=6) as pool:
         values = preferred(v for group in pool.map(isolated_probe, jobs) for v in group)
     answers = {v.device: v for v in values}
+    if KEY not in answers and any(is_rs7_wired(e) for e in entries):
+        # A control interface can appear before the keyboard collection.
+        # Ask for a follow-up without inventing a connected device.
+        answers[KEY] = Observation(KEY, "absent", detail="rs7-partial")
     return [answers.get(k, Observation(k, "absent")) for k in (MOUSE, KEY)]

@@ -173,6 +173,8 @@ class DeviceState:
 
     @property
     def panel_status(self):
+        if self.checking_connection:
+            return "正在重新检测有线键盘…"
         if self.usb_powered:
             return f"{self.status}  ·  USB 供电"
         if self.cached_settings:
@@ -206,9 +208,15 @@ class DeviceState:
         return "—" if self.percent is None else f"{self.percent}%"
 
     @property
+    def checking_connection(self):
+        return bool(self.current and self.current.detail == "checking-connection")
+
+    @property
     def status(self):
         if self.current is None:
             return "等待读取"
+        if self.checking_connection:
+            return "确认中"
         if self.stale:
             return {
                 "absent": "设备未连接",
@@ -259,6 +267,8 @@ class DeviceState:
         return f"{self.status}  ·  {self.data.received_at}"
 
     def tooltip(self):
+        if self.checking_connection:
+            return f"{self.model}\n{self.panel_status}"
         kind = "键盘" if self.kind == "keyboard" else "鼠标"
         if self.usb_powered:
             label = f"{self.model}\n{kind} · {self.connection_label} · USB 供电 · {self.status}"
